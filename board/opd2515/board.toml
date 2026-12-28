@@ -248,6 +248,12 @@ kernel_args = [
   "native-source-storage=1",
   "gpu-addon=1",
   "gpu-bundle-system=1",
+  # GPU driver logging (SHENG_LOG_GPU): NativeAdrenoMetalPlugin.mm reads log-gpu
+  # from kern.bootargs (this loader line), NOT from PE_builtin_boot_args (the pexpert
+  # fallback is only read by kernel-side PE_parse_boot_argn consumers) — so the token
+  # must live here. Replace the entry with log-gpu=0 to disable (appending a
+  # second token does not override: the plugin's first match wins).
+  "log-gpu=1",
   "apfs-boot-shim=1",
   "boot-payload-release=1",
   "cs-lazy=1",

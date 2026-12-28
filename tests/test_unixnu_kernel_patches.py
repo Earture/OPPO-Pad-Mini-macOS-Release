@@ -430,6 +430,13 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             len(cmdline), 1000,
             f"board.toml kernel_args too close to 1023-byte DarwinBoot cap ({len(cmdline)} bytes)",
         )
+        # 2b. log-gpu's only consumer (NativeAdrenoMetalPlugin.mm) reads it from
+        #     kern.bootargs (this loader line), NOT from PE_builtin_boot_args — the
+        #     token must live here and must not sit in the builtin literal (dead token).
+        #     Parsed with tomllib (structurally immune to quotes inside comments).
+        ka_tokens = tomllib.loads(board_toml)["payload"]["kernel_args"]
+        self.assertIn("log-gpu=1", ka_tokens, "log-gpu=1 belongs on the board.toml loader line (kern.bootargs reader)")
+        self.assertNotIn("log-gpu", builtin_val, "log-gpu must NOT sit in PE_builtin_boot_args (no PE_parse_boot_argn reader)")
 
         # 3. Opd2515Ethernet prefers /chosen/mac-address-wifi0 and publishes IOPrimaryInterface on en0.
         eth = (BOARD_DIR / "package" / "Opd2515Ethernet.cpp").read_text(encoding="utf-8")
