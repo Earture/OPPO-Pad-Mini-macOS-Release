@@ -327,10 +327,18 @@ struct RemotePageJsTestMain {
         expectTrue(ctx, "OPDRemoteCore.KEEPALIVE_INTERVAL_MS <= 30000 && OPDRemoteCore.KEEPALIVE_INTERVAL_MS < 60000",
                    "keep-alive cadence stays well under the server ownerIdleTimeout (60 s, OPDRemoteServer.swift)")
 
+        // --- M18 long-poll /status (poll-delay seam + backoff parity) ---
+        expectTrue(ctx, "OPDRemoteCore.pollDelayMs(true) === 0",
+                   "held response (token moved or idle timeout) → re-arm immediately")
+        expectTrue(ctx, "OPDRemoteCore.pollDelayMs(false) === 1000",
+                   "instant answer (old server / failed fetch) → 1 s backoff")
+        expectTrue(ctx, "OPDRemoteCore.POLL_BACKOFF_MS < 3000",
+                   "backoff stays strictly under the pre-M18 3 s poll (index.html)")
+
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_page_js_test (37 vectors: wire-cap parity (4096 B / 64 events) + utf8Size + grapheme backspace (UAX #29) + UTF-8 char-boundary chunking (1400 汉 / ASCII / mixed / empty / oversized) + draft-semantics batches (a/b→aab, cat→cot, delta, fresh, noop) + realtime-key batches (Enter-before-debounce, 🙂 backspace in-sync + pre-debounce) + serial queue (FIFO, one-in-flight, cb-then-pump, numbering, failure drain) + lazy batch (send-time build, multi-request AND, empty skip) + keep-alive ping (first-immediate, 24 s quiet, 25 s boundary, overdue, clock-back resync, cadence < server 60 s idle) GREEN)")
+        print("PASS: remote_page_js_test (40 vectors: wire-cap parity (4096 B / 64 events) + utf8Size + grapheme backspace (UAX #29) + UTF-8 char-boundary chunking (1400 汉 / ASCII / mixed / empty / oversized) + draft-semantics batches (a/b→aab, cat→cot, delta, fresh, noop) + realtime-key batches (Enter-before-debounce, 🙂 backspace in-sync + pre-debounce) + serial queue (FIFO, one-in-flight, cb-then-pump, numbering, failure drain) + lazy batch (send-time build, multi-request AND, empty skip) + keep-alive ping (first-immediate, 24 s quiet, 25 s boundary, overdue, clock-back resync, cadence < server 60 s idle) + long-poll poll-delay (held→0, instant→1 s backoff < 3 s) GREEN)")
     }
 }

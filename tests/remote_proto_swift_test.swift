@@ -194,6 +194,80 @@ private func testStatusFocus() {
     check(obj2?["focus"] as? String == "", "empty token stays an empty string (page baseline)")
 }
 
+// MARK: - M18 long-poll /status (waiter table + held flag)
+
+private func testStatusWaiters() {
+    // Persistent keys: ObjectIdentifier does not retain its object, so the
+    // test holds the key instances for the function's lifetime.
+    final class Key {}
+    let kA = Key(), kB = Key(), kC = Key(), kD = Key(), kE = Key()
+    let kF = Key(), kG = Key(), kX = Key()
+    // arm ×2 → fire: both handlers fire exactly once, table empties.
+    var w = OPDStatusWaiters()
+    var firedA = 0, firedB = 0
+    w.arm(ObjectIdentifier(kA)) { firedA += 1 }
+    w.arm(ObjectIdentifier(kB)) { firedB += 1 }
+    check(w.count == 2, "two armed waiters")
+    w.fire()
+    check(firedA == 1 && firedB == 1, "fire drains every armed waiter exactly once")
+    check(w.count == 0, "fire empties the table")
+
+    // dismiss before fire: never called.
+    var w2 = OPDStatusWaiters()
+    var firedC = 0
+    w2.arm(ObjectIdentifier(kC)) { firedC += 1 }
+    w2.dismiss(ObjectIdentifier(kC))
+    w2.fire()
+    check(firedC == 0 && w2.count == 0, "dismissed waiter never fires")
+
+    // fireOne: only the targeted waiter, only while armed.
+    var w3 = OPDStatusWaiters()
+    var firedD = 0, firedE = 0
+    w3.arm(ObjectIdentifier(kD)) { firedD += 1 }
+    w3.arm(ObjectIdentifier(kE)) { firedE += 1 }
+    w3.fireOne(ObjectIdentifier(kD))
+    check(firedD == 1 && firedE == 0 && w3.count == 1, "fireOne answers only the targeted waiter")
+    w3.fireOne(ObjectIdentifier(kD))
+    check(firedD == 1, "fireOne on an already-fired id is a no-op")
+    w3.fireOne(ObjectIdentifier(kX))
+    check(firedD == 1 && w3.count == 1, "fireOne on an unknown id is a no-op")
+
+    // clear: everything drops without firing.
+    var w4 = OPDStatusWaiters()
+    var firedF = 0
+    w4.arm(ObjectIdentifier(kF)) { firedF += 1 }
+    w4.clear()
+    w4.fire()
+    check(firedF == 0 && w4.count == 0, "clear drops waiters without firing")
+
+    // re-arm the same id: replaces the previous handler.
+    var w5 = OPDStatusWaiters()
+    var firedG = 0, firedH = 0
+    w5.arm(ObjectIdentifier(kG)) { firedG += 1 }
+    w5.arm(ObjectIdentifier(kG)) { firedH += 1 }
+    check(w5.count == 1, "re-arm replaces the entry")
+    w5.fire()
+    check(firedG == 0 && firedH == 1, "re-armed id fires the new handler only")
+}
+
+private func testStatusHeldFlag() {
+    // M18: `held` rides /status so the page knows the response was a held
+    // long-poll answer (re-arm now) vs an instant one (1 s backoff).
+    let held = OPDRemoteServer.statusJSON(ownerID: nil, ownerName: "", pageVersion: nil,
+                                          manualAccept: false, accepted: false,
+                                          localMode: false, tabletID: "29c7",
+                                          focusToken: "501:7", held: true)
+    let plain = OPDRemoteServer.statusJSON(ownerID: nil, ownerName: "", pageVersion: nil,
+                                           manualAccept: false, accepted: false,
+                                           localMode: false, tabletID: "29c7",
+                                           focusToken: "501:7")
+    let heldObj = (try? JSONSerialization.jsonObject(with: held)) as? [String: Any]
+    let plainObj = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any]
+    check(heldObj?["held"] as? Bool == true, "held=true rides the JSON (long-poll answer)")
+    check(plainObj?["held"] as? Bool == false, "default held=false rides the JSON (instant answer)")
+    check(heldObj?["focus"] as? String == "501:7", "held response keeps the focus token")
+}
+
 // MARK: - Phone URL reachability (link-local exclusion, RFC 3927)
 
 private func testPhoneURLReachability() {
@@ -390,6 +464,8 @@ struct RemoteProtoSwiftTestMain {
         testPortFormatting()
         testMdnsURL()
         testStatusFocus()
+        testStatusWaiters()
+        testStatusHeldFlag()
         testPhoneURLReachability()
         testInjectionPlans()
         testFraming()
@@ -402,6 +478,6 @@ struct RemoteProtoSwiftTestMain {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (17/17 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + phone URL reachability + injection plans + HTTP framing + lifecycle stop + lifecycle generation + owner decision + bad-PIN rate limit GREEN)")
+        print("PASS: remote_proto_swift_test (19/19 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + long-poll waiter table + held flag + phone URL reachability + injection plans + HTTP framing + lifecycle stop + lifecycle generation + owner decision + bad-PIN rate limit GREEN)")
     }
 }

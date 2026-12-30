@@ -27,6 +27,10 @@
 // ping cadence (25 s, well under the server's 60 s owner idle timeout) keeps the
 // paired session alive while the phone is idle or backgrounded; the time-window
 // decision is this pure seam, pinned by host vectors.
+//
+// M18 (audit: field-switch clear latency): POLL_BACKOFF_MS / pollDelayMs — the
+// page long-polls /status (?wait=1); a held response re-arms immediately, an
+// instant answer backs off 1 s (never hot-spins); pinned by host vectors.
 (function (global) {
   "use strict";
 
@@ -113,6 +117,18 @@
     return now - lastPingAt >= interval || now < lastPingAt;
   }
 
+  /// M18 (audit: field-switch clear latency): the page long-polls /status
+  /// (?wait=1) — the server holds the request until the focus token changes or
+  /// statusHold (20 s, OPDRemoteServer.statusHold) elapses and marks the
+  /// response `held: true`. A held response re-arms the loop immediately; an
+  /// instant answer (old server without hold support, or a failed fetch) backs
+  /// off so the loop never hot-spins.
+  var POLL_BACKOFF_MS = 1000;
+
+  function pollDelayMs(held) {
+    return held ? 0 : POLL_BACKOFF_MS;
+  }
+
   /// One in-flight request at a time; FIFO arrival; `seq` strictly increases
   /// per send (batch numbering on the wire). A failed batch still drains the
   /// queue and reports its result.
@@ -196,6 +212,8 @@
     buildRealtimeBatch: buildRealtimeBatch,
     KEEPALIVE_INTERVAL_MS: KEEPALIVE_INTERVAL_MS,
     pingDue: pingDue,
+    POLL_BACKOFF_MS: POLL_BACKOFF_MS,
+    pollDelayMs: pollDelayMs,
     SerialQueue: SerialQueue,
   };
 })(typeof globalThis !== "undefined" ? globalThis : (typeof window !== "undefined" ? window : this));

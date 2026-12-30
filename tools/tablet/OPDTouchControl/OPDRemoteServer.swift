@@ -28,6 +28,42 @@ public struct OPDRemoteStatus {
     public var failure: String?
 }
 
+/// M18 (long-poll /status — pure seam, host test compiles the same source):
+/// One held-response closure per connection id. `/status?wait=1` arms a
+/// waiter; `fire()` drains every armed waiter (the focus token moved — answer
+/// all held requests NOW); `fireOne(id)` answers a single waiter only while it
+/// is still armed (hold-timeout path); `dismiss(id)` drops one without firing
+/// (the connection died); `clear()` drops all (server stop).
+public struct OPDStatusWaiters {
+    private var entries: [ObjectIdentifier: () -> Void] = [:]
+
+    public var count: Int { entries.count }
+
+    public mutating func arm(_ id: ObjectIdentifier, _ fire: @escaping () -> Void) {
+        entries[id] = fire
+    }
+
+    public mutating func dismiss(_ id: ObjectIdentifier) {
+        entries.removeValue(forKey: id)
+    }
+
+    public mutating func fireOne(_ id: ObjectIdentifier) {
+        guard let fire = entries[id] else { return }
+        entries.removeValue(forKey: id)
+        fire()
+    }
+
+    public mutating func fire() {
+        let fired = entries
+        entries.removeAll()
+        for fire in fired.values { fire() }
+    }
+
+    public mutating func clear() {
+        entries.removeAll()
+    }
+}
+
 public final class OPDRemoteServer {
     // MARK: Config (single serial owner — M10, audit item 3: MainActor writes hop
     // through the server queue; queue-side readers touch the locked mirrors
@@ -48,8 +84,14 @@ public final class OPDRemoteServer {
     /// on every observed focus change (NSWorkspace activation + OPDFocusMonitor
     /// side-channel). `/status` carries it as `focus`; the phone page clears its
     /// buffer when it changes (tablet switched input field). Same serialized
-    /// write path as the rest of the config (M10).
-    public var focusToken: String { get { queue.sync { self.focusTokenLocked } } set { queue.async { self.focusTokenLocked = newValue } } }
+    /// write path as the rest of the config (M10). M18: every set also drains
+    /// the long-poll `/status` waiters — a held request answers the instant the
+    /// token moves, so the phone buffer clears at bump time instead of waiting
+    /// for the next 3 s poll.
+    public var focusToken: String {
+        get { queue.sync { self.focusTokenLocked } }
+        set { queue.async { self.focusTokenLocked = newValue; self.fireStatusWaitersLocked() } }
+    }
 
     /// Per-tablet identity (persisted random 4-hex, stable across launches):
     /// disambiguates several tablets on one LAN segment — mDNS instance name
@@ -77,6 +119,11 @@ public final class OPDRemoteServer {
 
     public static let ownerIdleTimeout: TimeInterval = 60
 
+    /// M18: long-poll budget for `/status?wait=1` — the held request returns as
+    /// soon as the focus token changes (fireStatusWaitersLocked) or after this
+    /// many seconds idle; the page re-arms immediately either way.
+    public static let statusHold: TimeInterval = 20
+
     private let queue = DispatchQueue(label: "com.opd.remote.server")
     private var listener: NWListener?
     private var mdns: NetService?
@@ -100,6 +147,8 @@ public final class OPDRemoteServer {
     /// stored at route() and consumed ONCE by respond() — a whole request logs
     /// exactly one line instead of conn-accepted/route/respond/send-done.
     private var routeInfo: [ObjectIdentifier: String] = [:]
+    /// M18: held `/status?wait=1` responses, one per connection (server queue).
+    private var statusWaiters = OPDStatusWaiters()
     private var lastFailure: String?
 
     public static let maxConnections = 4
@@ -189,6 +238,7 @@ public final class OPDRemoteServer {
         for conn in liveConnections { conn.cancel() }
         liveConnections.removeAll()
         pendingReads.removeAll()
+        statusWaiters.clear() // M18: held /status requests die with the connections (page re-polls)
         releaseOwnerLocked()
         onStatusChanged?()
     }
@@ -483,6 +533,7 @@ public final class OPDRemoteServer {
         liveConnections.removeAll { $0 === conn }
         pendingReads.removeValue(forKey: ObjectIdentifier(conn))
         routeInfo.removeValue(forKey: ObjectIdentifier(conn)) // M15: no leak on unanswered conns
+        statusWaiters.dismiss(ObjectIdentifier(conn)) // M18: no leak on dead held conns
     }
 
     /// Accumulate bytes until a complete HTTP request is present. The phone's
@@ -530,7 +581,12 @@ public final class OPDRemoteServer {
             return
         }
         if req.method == "GET" && (req.path == "/status" || req.path.hasPrefix("/status?")) {
-            respond(conn, 200, "application/json", statusJSON(requestedOwner: Self.ownerParam(in: req.path)))
+            let requestedOwner = Self.ownerParam(in: req.path)
+            if Self.queryParam(in: req.path, "wait") == "1" {
+                armStatusWaiter(conn, requestedOwner: requestedOwner) // M18: hold until the token moves
+            } else {
+                respond(conn, 200, "application/json", statusJSON(requestedOwner: requestedOwner))
+            }
             return
         }
         if req.method == "POST" && req.path == "/event" {
@@ -567,29 +623,63 @@ public final class OPDRemoteServer {
     /// /status can answer `you`: "owner" | "other" | "none" (§6). Owner ids are
     /// `p` + base36, so no percent-decoding is needed.
     private static func ownerParam(in path: String) -> String? {
+        return Self.queryParam(in: path, "owner")
+    }
+
+    /// Query-string pair lookup (`?owner=<id>&wait=1`) — both values are
+    /// alphanumeric (owner ids are `p` + base36; `wait` is `1`), so no
+    /// percent-decoding is needed.
+    private static func queryParam(in path: String, _ key: String) -> String? {
         let q = path.dropFirst("/status".count)
         guard q.hasPrefix("?") else { return nil }
         for pair in q.dropFirst().split(separator: "&") {
             let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            if kv.count == 2 && kv[0] == "owner" { return String(kv[1]) }
+            if kv.count == 2 && kv[0] == key { return String(kv[1]) }
         }
         return nil
     }
 
-    private func statusJSON(requestedOwner: String? = nil) -> Data {
+    /// M18: hold one `/status?wait=1` response until the focus token changes
+    /// (fireStatusWaitersLocked) or `statusHold` seconds elapse. The connection
+    /// has no read deadline after routing (:519), so the hold is safe; a dead
+    /// connection drops its waiter via dropConnection, and a superseded
+    /// generation's timer is dropped by the generation guard.
+    private func armStatusWaiter(_ conn: NWConnection, requestedOwner: String?) {
+        let id = ObjectIdentifier(conn)
+        statusWaiters.arm(id) { [weak self] in
+            guard let self else { return }
+            self.respond(conn, 200, "application/json",
+                         self.statusJSON(requestedOwner: requestedOwner, held: true))
+        }
+        let gen = generation
+        queue.asyncAfter(deadline: .now() + Self.statusHold) { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.statusWaiters.fireOne(id) // idle timeout — answer with current state
+        }
+    }
+
+    /// M18: the focus token moved — answer every held /status request now.
+    private func fireStatusWaitersLocked() {
+        statusWaiters.fire()
+    }
+
+    private func statusJSON(requestedOwner: String? = nil, held: Bool = false) -> Data {
         Self.statusJSON(ownerID: ownerID, ownerName: ownerName, pageVersion: pageVersion,
                         manualAccept: manualAcceptLocked, accepted: ownerAccepted,
                         localMode: ownerLocalMode, tabletID: tabletID,
-                        focusToken: focusTokenLocked, requestedOwner: requestedOwner)
+                        focusToken: focusTokenLocked, requestedOwner: requestedOwner,
+                        held: held)
     }
 
     /// Pure `/status` JSON seam (host test compiles the same source, Red→Green):
     /// `focus` carries the tablet's focus token so the phone page can clear its
-    /// buffer when the tablet switches input field (§7).
+    /// buffer when the tablet switches input field (§7). `held` (M18) marks a
+    /// long-poll answer — the page re-arms the poll loop immediately on a held
+    /// response and backs off 1 s on an instant one.
     public static func statusJSON(ownerID: String?, ownerName: String, pageVersion: Int?,
                                   manualAccept: Bool, accepted: Bool, localMode: Bool,
                                   tabletID: String, focusToken: String,
-                                  requestedOwner: String? = nil) -> Data {
+                                  requestedOwner: String? = nil, held: Bool = false) -> Data {
         var you: Any = NSNull()
         if ownerID != nil {
             you = (requestedOwner ?? "") == ownerID ? "owner" : "other"
@@ -605,6 +695,7 @@ public final class OPDRemoteServer {
             "you": you,
             "tablet": tabletID,
             "focus": focusToken,
+            "held": held, // M18: true when this response was a held long-poll answer
         ]
         return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
     }

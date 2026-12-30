@@ -314,10 +314,12 @@
     send([{ type: "hello", pageVersion: PAGE_VERSION }], null);
   });
 
-  function refresh() {
-    fetch("/status?owner=" + encodeURIComponent(owner))
+  function refresh(done) {
+    var held = false;
+    fetch("/status?owner=" + encodeURIComponent(owner) + "&wait=1")
       .then(function (r) { return r.json(); })
       .then(function (s) {
+        held = !!s.held;   // M18: long-poll answer flag — drives the next-poll delay
         connected = !!s.connected;
         manualAccept = !!s.manualAccept;
         accepted = !!s.accepted;
@@ -363,11 +365,27 @@
           lastFocus = s.focus;
         }
       })
-      .catch(function () { connected = false; setStatus("reconnecting…", "err"); });
+      .catch(function () { connected = false; setStatus("reconnecting…", "err"); })
+      .then(function () { if (done) done(held); });
   }
 
-  refresh();
-  setInterval(refresh, 3000);
+  // M18: long-poll /status — the server holds each request until the focus
+  // token changes (or 20 s idle) and marks the response `held: true`, so a
+  // tablet field switch clears the phone buffer at bump time instead of waiting
+  // for the next 3 s poll (measured 0.5–2.5 s phase-random before M18). The
+  // loop re-arms itself on every response; `pollDelayMs` (core-module seam)
+  // backs off 1 s on an instant answer (old server / failed fetch) so the loop
+  // never hot-spins.
+  var statusInFlight = false;
+  function pollStatus() {
+    if (statusInFlight) return;
+    statusInFlight = true;
+    refresh(function (held) {
+      statusInFlight = false;
+      setTimeout(pollStatus, OPDRemoteCore.pollDelayMs(held));
+    });
+  }
+  pollStatus();
   if (pin) send([{ type: "hello", pageVersion: PAGE_VERSION }], null);
 
   // M15 (audit item): keep-alive ping. The server's 60 s idle watchdog releases
