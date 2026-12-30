@@ -313,10 +313,24 @@ struct RemotePageJsTestMain {
         })()
         """, "empty build skips the wire, reports ok, and drains the queue")
 
+        // --- M15 keep-alive ping (time-window seam + server-timeout parity) ---
+        expectTrue(ctx, "OPDRemoteCore.pingDue(0, 1) === true",
+                   "never pinged (lastPingAt=0 sentinel) → first ping due immediately")
+        expectTrue(ctx, "OPDRemoteCore.pingDue(1000, 25000) === false",
+                   "24 s after the last ping → not yet due (interval 25 s)")
+        expectTrue(ctx, "OPDRemoteCore.pingDue(1000, 26000) === true",
+                   "exactly 25 s after the last ping → due (boundary inclusive)")
+        expectTrue(ctx, "OPDRemoteCore.pingDue(1000, 31000) === true",
+                   "30 s after the last ping → overdue")
+        expectTrue(ctx, "OPDRemoteCore.pingDue(5000, 3000) === true",
+                   "clock moved backwards (sleep resume / NTP step) → due, resync instead of stall")
+        expectTrue(ctx, "OPDRemoteCore.KEEPALIVE_INTERVAL_MS <= 30000 && OPDRemoteCore.KEEPALIVE_INTERVAL_MS < 60000",
+                   "keep-alive cadence stays well under the server ownerIdleTimeout (60 s, OPDRemoteServer.swift)")
+
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_page_js_test (31 vectors: wire-cap parity (4096 B / 64 events) + utf8Size + grapheme backspace (UAX #29) + UTF-8 char-boundary chunking (1400 汉 / ASCII / mixed / empty / oversized) + draft-semantics batches (a/b→aab, cat→cot, delta, fresh, noop) + realtime-key batches (Enter-before-debounce, 🙂 backspace in-sync + pre-debounce) + serial queue (FIFO, one-in-flight, cb-then-pump, numbering, failure drain) + lazy batch (send-time build, multi-request AND, empty skip) GREEN)")
+        print("PASS: remote_page_js_test (37 vectors: wire-cap parity (4096 B / 64 events) + utf8Size + grapheme backspace (UAX #29) + UTF-8 char-boundary chunking (1400 汉 / ASCII / mixed / empty / oversized) + draft-semantics batches (a/b→aab, cat→cot, delta, fresh, noop) + realtime-key batches (Enter-before-debounce, 🙂 backspace in-sync + pre-debounce) + serial queue (FIFO, one-in-flight, cb-then-pump, numbering, failure drain) + lazy batch (send-time build, multi-request AND, empty skip) + keep-alive ping (first-immediate, 24 s quiet, 25 s boundary, overdue, clock-back resync, cadence < server 60 s idle) GREEN)")
     }
 }

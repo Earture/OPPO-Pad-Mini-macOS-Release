@@ -96,6 +96,10 @@ public final class OPDRemoteServer {
     private var generation = 0
     private var liveConnections: [NWConnection] = []
     private var pendingReads: [ObjectIdentifier: Date] = [:]
+    /// M15 (audit item, production logging): per-connection "METHOD path" label
+    /// stored at route() and consumed ONCE by respond() — a whole request logs
+    /// exactly one line instead of conn-accepted/route/respond/send-done.
+    private var routeInfo: [ObjectIdentifier: String] = [:]
     private var lastFailure: String?
 
     public static let maxConnections = 4
@@ -456,7 +460,6 @@ public final class OPDRemoteServer {
     // MARK: HTTP
 
     private func handle(_ conn: NWConnection) {
-        opdKbdPerfLog("[remote] conn accepted")
         conn.stateUpdateHandler = { [weak self] state in
             if case .failed = state { conn.cancel() }
             switch state {
@@ -479,6 +482,7 @@ public final class OPDRemoteServer {
     private func dropConnection(_ conn: NWConnection) {
         liveConnections.removeAll { $0 === conn }
         pendingReads.removeValue(forKey: ObjectIdentifier(conn))
+        routeInfo.removeValue(forKey: ObjectIdentifier(conn)) // M15: no leak on unanswered conns
     }
 
     /// Accumulate bytes until a complete HTTP request is present. The phone's
@@ -513,7 +517,7 @@ public final class OPDRemoteServer {
     /// (framing returns `.incomplete` / `.truncated` first).
     private func route(_ conn: NWConnection, _ req: ParsedRequest) {
         pendingReads.removeValue(forKey: ObjectIdentifier(conn)) // M10: routed — no read deadline applies
-        opdKbdPerfLog("[remote] route \(req.method) \(req.path) body=\(req.body.count)")
+        routeInfo[ObjectIdentifier(conn)] = "\(req.method) \(req.path)" // M15: logged once, at respond()
 
         if req.method == "GET" && (req.path == "/" || req.path.hasPrefix("/index.html")) {
             servePage(conn)
@@ -642,6 +646,10 @@ public final class OPDRemoteServer {
                 if case .hello = event { return true }
                 return false
             }
+            let eventsOnlyPing = !events.isEmpty && events.allSatisfy { event in
+                if case .ping = event { return true }
+                return false
+            }
             if let toggle = events.compactMap({ event -> Bool? in
                 if case .local(let active) = event { return active }
                 return nil
@@ -674,6 +682,15 @@ public final class OPDRemoteServer {
             // silent takeover by whoever happens to POST last.
             switch Self.ownerDecision(currentOwner: ownerID, requester: owner, hasHello: hasHello) {
             case .claim:
+                // M15: a ping-only batch is pure keep-alive — in tablet mode the
+                // release is sticky (an in-flight ping across the mode switch must
+                // not re-arm the phone keyboard); in phone mode it re-claims an
+                // idle-expired session so the paired phone keeps typing.
+                if eventsOnlyPing && ownerLocalMode {
+                    lastActivity = Date()
+                    respond(conn, 200, "application/json", okJSON(events.count))
+                    return
+                }
                 claimLocked(owner: owner, name: name)
             case .takeover:
                 takeoverLocked(owner: owner, name: name)
@@ -730,9 +747,16 @@ public final class OPDRemoteServer {
         }
         var out = Data("HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n".utf8)
         out.append(body)
-        opdKbdPerfLog("[remote] respond \(status) bytes=\(out.count)")
+        // M15 (audit item, production logging): ONE line per whole request —
+        // "METHOD path -> status bytes". Exceptions keep their own lines (branch
+        // counters above, send error below) and are never throttled by the
+        // success path (L-06).
+        let route = routeInfo.removeValue(forKey: ObjectIdentifier(conn)) ?? "?"
+        opdKbdPerfLog("[remote] \(route) -> \(status) bytes=\(out.count)")
         conn.send(content: out, completion: .contentProcessed { err in
-            opdKbdPerfLog("[remote] send done err=\(err.map { String(describing: $0) } ?? "nil")")
+            if let err {
+                opdKbdPerfLog("[remote] send error after \(route): \(String(describing: err))")
+            }
             conn.cancel()
         })
     }

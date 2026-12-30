@@ -369,6 +369,28 @@
   refresh();
   setInterval(refresh, 3000);
   if (pin) send([{ type: "hello", pageVersion: PAGE_VERSION }], null);
+
+  // M15 (audit item): keep-alive ping. The server's 60 s idle watchdog releases
+  // the owner session on POST silence — the /status GET poll does NOT refresh it —
+  // so a paired phone that stops typing loses the keyboard, and Safari throttles
+  // timers once the tab is backgrounded. A ping every 25 s (core-module seam +
+  // parity vector: well under the 60 s timeout) keeps the session; on tab resume
+  // an immediate ping re-arms before the user types. Tablet mode stays quiet (the
+  // server's ping-only claim guard is the backstop for in-flight pings across the
+  // mode switch); an unpaired visitor stays quiet too (no 401 spam).
+  var lastPingAt = 0;
+  function sendPing() {
+    lastPingAt = Date.now();
+    send([{ type: "ping" }], null);
+  }
+  setInterval(function () {
+    if (!pin || localMode) return;
+    if (!OPDRemoteCore.pingDue(lastPingAt, Date.now(), OPDRemoteCore.KEEPALIVE_INTERVAL_MS)) return;
+    sendPing();
+  }, 5000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && pin && !localMode) sendPing();
+  });
 </script>
 </body>
 </html>

@@ -22,11 +22,19 @@
 //     increasing batch numbers; enqueueBatch defers the build to SEND TIME so a
 //     job queued behind an in-flight one never ships a stale delta (the M12
 //     Enter-before-debounce duplicate-text race).
+//
+// M15 (audit item, keep-alive): KEEPALIVE_INTERVAL_MS / pingDue — the page's
+// ping cadence (25 s, well under the server's 60 s owner idle timeout) keeps the
+// paired session alive while the phone is idle or backgrounded; the time-window
+// decision is this pure seam, pinned by host vectors.
 (function (global) {
   "use strict";
 
   var MAX_TEXT_BYTES = 4096;         // OPDRemoteProto.maxTextBytes
   var MAX_EVENTS_PER_REQUEST = 64;   // OPDRemoteProto.maxEventsPerRequest
+  // M15: keep-alive ping cadence — must stay well under the server's owner idle
+  // timeout (OPDRemoteServer.ownerIdleTimeout = 60 s); a parity vector pins it.
+  var KEEPALIVE_INTERVAL_MS = 25000;
 
   function utf8Size(s) {
     var n = 0;
@@ -93,6 +101,16 @@
     var events = buildTextBatch(prev, next);
     if (usage) events.push({ type: "key", usage: usage });
     return { after: after, events: events };
+  }
+
+  /// M15 (audit item, time-window seam): a keep-alive ping is due when the last
+  /// one is at least `intervalMs` old. `lastPingAt = 0` (never pinged) is due
+  /// immediately; a clock that moved backwards (resume from sleep / NTP step) is
+  /// also due — resync instead of stalling until wall time catches up.
+  function pingDue(lastPingAt, now, intervalMs) {
+    if (!lastPingAt) return true;               // never pinged (sentinel 0) → due now
+    var interval = intervalMs || KEEPALIVE_INTERVAL_MS;
+    return now - lastPingAt >= interval || now < lastPingAt;
   }
 
   /// One in-flight request at a time; FIFO arrival; `seq` strictly increases
@@ -176,6 +194,8 @@
     chunkText: chunkText,
     buildTextBatch: buildTextBatch,
     buildRealtimeBatch: buildRealtimeBatch,
+    KEEPALIVE_INTERVAL_MS: KEEPALIVE_INTERVAL_MS,
+    pingDue: pingDue,
     SerialQueue: SerialQueue,
   };
 })(typeof globalThis !== "undefined" ? globalThis : (typeof window !== "undefined" ? window : this));
