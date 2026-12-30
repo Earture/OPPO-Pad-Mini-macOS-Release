@@ -158,6 +158,21 @@ private func testPortFormatting() {
           "grouping(.never) renders the port without thousands separators")
 }
 
+// MARK: - mDNS URL port rendering (no locale grouping)
+
+private func testMdnsURL() {
+    // The settings mDNS line embedded `\(store.remotePort)` inside a Text literal;
+    // LocalizedStringKey/localized interpolation groups integers (host probe,
+    // macOS 26 SDK: `String(localized: "…:\(8765)/")` → `…:8,765/`), rendering
+    // the port with a thousands separator and corrupting the URL (user-reported
+    // 2026-12-30, after the M4 TextField fix). The plain-interpolation seam must
+    // keep the port exact.
+    check(OPDRemoteServer.mdnsURL(port: 8765) == "http://OPPO-Pad-Mini.local:8765/",
+          "mDNS URL carries the port ungrouped")
+    check(!OPDRemoteServer.mdnsURL(port: 8765).contains(","),
+          "mDNS URL has no thousands separator")
+}
+
 // MARK: - Phone URL reachability (link-local exclusion, RFC 3927)
 
 private func testPhoneURLReachability() {
@@ -201,6 +216,7 @@ struct RemoteProtoSwiftTestMain {
         testDecodeBatch()
         testLocalToggle()
         testPortFormatting()
+        testMdnsURL()
         testPhoneURLReachability()
         testInjectionPlans()
 
@@ -208,6 +224,6 @@ struct RemoteProtoSwiftTestMain {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (10/10 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + phone URL reachability + injection plans GREEN)")
+        print("PASS: remote_proto_swift_test (11/11 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + phone URL reachability + injection plans GREEN)")
     }
 }

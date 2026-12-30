@@ -108,6 +108,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 | 多手机同网 | 单属主 + 自动接管（后连的正确 PIN 顶替先连的；旧端一键取回） | §6 |
 | 多平板同网段 | 每平板独立监听 + 独立属主；mDNS 实例名带每平板 4-hex 标识（`OPPO-Pad-Mini Keyboard (xxxx)`），`/status` 回 `tablet` 位，页面显示 `tablet · xxxx`；设置页提示用本机 IP 精确指向（mDNS 名可能重复） | §6 |
 | 手机打开列表混入不可达 IP | 设置页手机 URL 只列 LAN/热点地址；169.254/16 链本地（USB-C Mac 直连链）经 `phoneURL` 剔除 —— 手机在 Wi-Fi 网段路由不到 | RFC 3927；2026-12-30 用户现场反馈 |
+| mDNS URL 行端口带千分位（`8,765`） | 端口经 `mdnsURL` seam 纯 Swift 内插建串；`Text` 字面量插值（LocalizedStringKey/`String(localized:)`）按 locale 分组整数（主机探针实证：`…:\(8765)/` → `…:8,765/`），M4 只修了 TextField `.number.grouping(.never)` 路径，漏了此路径 | macOS 26 SDK 行为；2026-12-30 用户现场反馈 |
 | 屏幕旋转 | 页面与注入均旋转无关 | 无 |
 | 双 IME 冲突 | 手机侧 IME 组字 → 只发**最终文本**（不走键码） | 避免平板二次 IME 介入，语义干净 |
 
@@ -126,7 +127,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 
 **Gate C（Red→Green，真源码）**
 - `tests/remote_proto_swift_test.swift` 直接编译生产 `OPDRemoteProto.swift`（同 `kbd_engine_swift_test.swift:1-7` 模式，禁抄写副本）。
-- 覆盖：text/key/combo 解码、PIN 校验、版本 fail-closed、超限拒绝、CJK round-trip、`usage` 名→码映射（USB HID v1.22 规范向量）、批量信封、`local` 切换事件（含缺 `active`/非 bool fail-closed）、注入计划保序（`local` 无注入）、端口格式 spec 向量、`phoneURL` 可达性（RFC 3927 链本地剔除，同源编译 `OPDRemoteServer.swift`）。
+- 覆盖：text/key/combo 解码、PIN 校验、版本 fail-closed、超限拒绝、CJK round-trip、`usage` 名→码映射（USB HID v1.22 规范向量）、批量信封、`local` 切换事件（含缺 `active`/非 bool fail-closed）、注入计划保序（`local` 无注入）、端口格式 spec 向量、`mdnsURL` 端口无分组向量、`phoneURL` 可达性（RFC 3927 链本地剔除，同源编译 `OPDRemoteServer.swift`）。
 - 接线：`preflight_audit.py` `_run_swift`（`:1312`），照 `l10n_swift_test` 注册（`:1439-1444`）。
 - `check_pr_hygiene.py`：`.swift` SPDX + `tests/*_test.swift` 命名（`:175`）。
 

@@ -454,6 +454,14 @@ public final class OPDRemoteServer {
 
     // MARK: LAN URL helper (settings UI fallback display)
 
+    /// mDNS URL for the phone — built with plain Swift interpolation. Callers must
+    /// NOT embed the port inside a `Text` literal: LocalizedStringKey interpolation
+    /// groups integers with locale separators (host probe, macOS 26 SDK:
+    /// `String(localized: "…:\(8765)/")` → `…:8,765/`), corrupting the URL (§7).
+    public static func mdnsURL(port: UInt16) -> String {
+        "http://OPPO-Pad-Mini.local:\(port)/"
+    }
+
     /// Phone-reachable URL for one interface address — `nil` when the address is
     /// not reachable from a phone on the LAN: link-local 169.254/16 (RFC 3927) is
     /// the USB-C Mac-direct link, not routable from the Wi-Fi segment (§7). Pure

@@ -225,14 +225,20 @@ struct OPDKeyboardSettingsView: View {
                 }
                 Toggle(OPDL10n.s(en: "Manual accept (tablet confirms each phone)", zh: "手动接受（平板逐台确认）"), isOn: $store.remoteManualAccept)
                 if store.remoteEnabled {
+                    let remotePort = UInt16(min(65535, max(1, store.remotePort)))
                     Text(OPDL10n.s(en: "Open on the phone:", zh: "手机打开："))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("http://OPPO-Pad-Mini.local:\(store.remotePort)/")
+                    // Plain-interpolation seam, NOT a Text literal: LocalizedStringKey
+                    // interpolation groups integers (host probe, macOS 26 SDK —
+                    // `String(localized: "…:\(8765)/")` renders `…:8,765/`), which
+                    // corrupted the port inside the URL (M4 only fixed the TextField
+                    // `.number.grouping(.never)` path).
+                    Text(OPDRemoteServer.mdnsURL(port: remotePort))
                         .font(.caption)
                         .monospaced()
                         .textSelection(.enabled)
-                    ForEach(OPDRemoteServer.localURLs(port: UInt16(min(65535, max(1, store.remotePort)))), id: \.self) { url in
+                    ForEach(OPDRemoteServer.localURLs(port: remotePort), id: \.self) { url in
                         Text(url)
                             .font(.caption)
                             .monospaced()
