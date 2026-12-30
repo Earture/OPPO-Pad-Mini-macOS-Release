@@ -1,0 +1,167 @@
+# 手机当键盘（Phone-as-Keyboard）设计稿 — 路线 B：Safari 零安装
+
+> 状态：**设计稿（待拍板）** · 2026-12-30
+> 范围：OPD2515 macOS 栈 · 宿主 = `OPDTouchControl.app`（用户级 agent）
+> 手机侧：iPhone（用户已确认）；页面天然兼容 Android/iPad 浏览器，零额外代码
+> 前置研判：Apple TV Remote 机制 = 目标设备文本框获焦 → 手机系统通知 → 点开用系统键盘输入 → 文字实时出现在目标设备。本设计复刻其**结果**（手机上打字、平板上出字），形态为「手机打开一次网页即用」。
+
+---
+
+## 1. 结论摘要
+
+**可行，且注入层零新增原语。** 虚拟键盘的按键注入链已全链实证：
+
+```
+App (Swift) ──OPDTouchBridge.sendKeyStateMods──▶ Feature Report 7 (kKbdInjectReportId=0x07)
+  ──▶ 内核 Opd2515TouchHid.cpp 解码 ──▶ sendKeyReport6 (6KRO) ──▶ 虚拟 HID 键盘 0x0627:0x0001
+  ──▶ 系统派发到前台输入框（抗 secure input，锁屏密码框已实证）
+```
+
+- 证据：`OPDHidBridge.mm:1405-1420`（`IOHIDDeviceSetReport` + `encodeKbdSetKeyState`）、`Opd2515TouchHid.cpp:718-740/602`、`OPDHidBridge.h:141-143`（Swift 可见导出 `sendKeyStateMods` / `sendConsumerTap` / `clearAllKeys`）。
+- CJK 最终文本：`pad_ui.py:1246-1252 copy_text`（pbcopy + Cmd+V over HID）已端到端实证 → 平板侧等价物 = `NSPasteboard` + `sendKeyStateMods(Cmd, V)`。
+- 新代码只有**传输层**（HTTP 监听 + mDNS + 网页），全部住进 `OPDTouchControl`（LSUIElement、AX trusted、已有 `OPDHidBridge` + `OPDKeyboardIPC` + 设置 UI + telemetry）——**不新增 App、不新增权限**。
+
+## 2. 目标 / 非目标
+
+**目标（MVP）**
+- iPhone Safari 打开一个页面 → 打字 → 平板前台输入框实时出字（ASCII + 中文 + Enter/方向/Cmd 组合键）。
+- 手机侧零安装（只有 Safari）；平板侧零新 App（住进 OPDTouchControl）。
+- **可选模式**：手机输入会话激活时虚拟键盘不弹出 —— 挂进既有「外部键盘接入 → 静默」策略面（`silenceOnExternalKeyboard` / `hasExternalHardwareKeyboard`），原键盘路径零改动。
+- 锁屏场景可用（会话在、app 在跑）——额外收益，见 §7。
+- Android/iPad 浏览器同页兼容（同一协议，零额外代码）。
+
+**非目标（明示边界）**
+- 登录前 `loginwindow`（无任何用户会话）远程打字 —— 用户级 agent 未运行，不在 MVP。
+- Apple TV 式「焦点触发系统通知推送」——需 Apple 生态 + 自建推送通道，三期可选。
+- 触控板/手势模式 —— 二期（同通道 + CGEvent 鼠标事件，成本低）。
+- iPhone 专属适配 —— 页面协议对任何浏览器一致。
+
+## 3. 用户流程
+
+1. **平板**：设置 →「手机键盘」Section（新增，模板 = OTG 开关 `OPDSettingsViews.swift:640-662`）→ 开启监听 → 页面显示 **PIN + URL/IP**（mDNS `http://OPPO-Pad-Mini.local:8765/`，兜底 `http://<IP>:8765/`）。
+2. **手机**：Safari 打开该 URL → 首次要求输入 PIN → 页面就绪。
+3. **打字**：点页面输入区 → iOS 键盘弹出 → 逐字输入 → 页面把字符流 POST 到平板 → 平板前台出字；Enter/方向/Cmd 键行按物理键语义注入。
+4. **状态**：平板 popover 显示「iPhone 正在输入 · 已连接」；断连自动恢复；第二台手机连入时按属主规则处理（§6）。
+5. **键盘让位**：会话激活期间虚拟键盘保持收起（与外接硬件键盘同一策略面）；会话结束自动恢复原行为 —— 不破坏原键盘。
+
+## 4. 架构
+
+```
+iPhone Safari（页面 = OPDTouchControl Resources 内置，随 app 分发）
+   │  HTTP POST（JSON 单向流，同网 LAN ~1-5 ms；无需 WebSocket）
+   ▼
+OPDRemoteServer.swift（NWListener，常驻）
+   ├─ OPDRemoteProto.swift   纯 Codable 协议解码 + usage 名→码映射   [Gate C 真源码单测]
+   ├─ PIN 校验 / 单键盘属主 / hello-ping 保活 / 状态回调
+   ▼
+OPDRemoteInjector.swift（事件 → 注入计划）
+   ├─ ASCII/控制键 → OPDTouchBridge.sendKeyStateMods（Feature Report 7）  [已实证]
+   ├─ 中文/最终文本 → NSPasteboard + sendKeyStateMods(Cmd, V)             [已实证]
+   └─ 断连/焦点切换 → clearAllKeys + 状态归位
+```
+
+- **键盘让位（不破坏原键盘）**：`OPDRemoteServer` 维护单一 `remoteKeyboardActive` 状态 → 挂进 `OPDLiquidGlassUI` store（`:80` 旁新增 `@Published`）→ 两处既有判定 OR 入（`OPDSettingsViews.swift:741`、`OPDLiquidGlassUI.swift:1291`）：`(hasExternalHardwareKeyboard || remoteKeyboardActive)` → 虚拟键盘静默。键盘 UI 零分支、零改动。
+
+- 监听器只**发布** mDNS（`NetService` publish，`_opdremote._tcp`），手机发起连接 —— 发布不触发 Local Network TCC（若 macOS 弹一次授权，接受即可；页面加载由手机侧发起，平板无需 TCC）。
+- 单向流 → **HTTP POST 足够**，无 WebSocket、无长连接保活负担；`NWListener` 常驻不依赖任何连接。
+
+## 5. 协议规格（`OPDRemoteProto.swift`，纯 Swift + Codable + Sendable）
+
+信封：`{"v":1, "pin":"…", "type":"…", …}`；批量：`{"v":1, "pin":"…", "events":[…]}`。
+
+| type | 载荷 | 注入计划 |
+|---|---|---|
+| `text` | `text: String`（最终文本，IMK 组字结果，CJK/ASCII 混排） | 分批 pasteboard + Cmd+V（每批 ≤ 4 KiB，超界拆批） |
+| `key` | `usage: String`（`enter`/`backspace`/`escape`/`tab`/`space`/`left`/`right`/`up`/`down`…） | `sendKeyStateMods(0, [usage→HID code])` |
+| `combo` | `mods: ["cmd","shift",…]` + `usage: String` | `sendKeyStateMods(modBits, [code])` |
+| `clear` | — | `clearAllKeys`（断连/焦点切换兜底） |
+| `hello`/`ping` | 页面版本 + 能力 | 保活 + 版本协商 |
+
+规则：
+- **fail-closed**：未知 `v`、未知 type、超限 → 400（对齐 `OPDAudioSettingsCore` 的 fail-closed 风格，`audio_settings_core_swift_test.swift:19-23` 的断言风格）。
+- 上限：单事件 `text` ≤ 4 KiB；每请求 `events` ≤ 64；PIN 4-6 位数字。**页面侧对超长输入（如整段粘贴）自行分批**，服务器只做防滥用上限 —— 注入层 1:1（每个 text 事件已 ≤ 上限，无需再拆批）。
+- `usage` 名→码映射为**纯函数**，期望向量来自 **USB HID Usage Tables v1.22**（usb.org 官方表）；与 `OPDHidKey`（`OPDKeyboardLayout.swift:154+`）同表镜像 —— 因 `OPDKeyboardLayout` 拖 AppKit/AX 重依赖链（`OPDFocusMonitor` 1437 行），host 测试只编译协议真源码 + 规范向量，镜像一致性由 review + kbd 侧 E2E 覆盖兜底。
+
+## 6. 安全与属主模型
+
+- **PIN**：设置页生成（默认 4 位随机，可改）；页面首次输入后存 Safari localStorage；错误 → 401 + 平板 toast 提示。量级同 AirDrop 配对码（同网明文 + 一次性口令，无 TLS）。
+- **单键盘属主**：先到先得；第二台手机连入 → 409「已有键盘在用」；平板可「接管」（旧端失效，新端接管）。
+- **手动接受模式**：默认**关**（纯 PIN，体验同 Apple TV）；可开 —— 平板弹 toast「iPhone 正在输入 · 接受/拒绝」，拒绝后该端 403。
+- **日志脱敏**：复用 `OPDLogSanitizer`（`tools/tablet/OPDTouchControl/OPDLogSanitizer.swift`）—— PIN 不入日志。
+- 无持久信任、无账号体系：关掉开关即全停。
+
+## 7. 失败模式与边界
+
+| 场景 | 行为 | 备注/风险 |
+|---|---|---|
+| Wi-Fi 断连 | 监听器常驻；页面显示重连；恢复后自动续传 | 继承 WCN7750 稳定性（#6/#115/#53 历史）；UI 必须带连接状态 |
+| mDNS 失效 | 设置页显示 IP 兜底 `http://IP:PORT/` | iOS 热点 mDNS 有历史风险 → **双通道**（mDNS + 手输 IP）；昨天 Mac↔平板走手机热点 mDNS SSH 已实证通路 |
+| 手机=热点 AP | AP↔client 直连，无隔离问题 | 昨天 Mac↔平板（双 client）已通，AP↔client 只会更容易 |
+| 锁屏（会话在） | **可用** —— app 锁屏时运行（`canBecomeVisibleWithoutLogin` + `OPDLockScreenKeyboardCore` 先例） | 额外收益；验收时补锁屏场景 |
+| 手机输入会话激活 | 虚拟键盘不弹出（复用外部键盘静默策略）；结束自动恢复 | 原键盘行为不变（用户约束①） |
+| 登录前 loginwindow | **不可用**（用户级 agent 未运行） | 明示边界；三期若需要 = 系统 daemon 或 OPDUnlock 集成 |
+| 密码框 | HID 路径抗 secure input（锁屏键盘实证）；粘贴入密码框系统允许 | 真机验证一次（Terminal `sudo` 提示 = secure input ON 现场） |
+| 息屏唤醒 | **风险项**：HID 键事件是否唤醒显示待验证 | 若不醒 → 补 wake 通道（内核已有 idle-lock 通知机制可参照） |
+| 多手机同网 | 单属主 + 接管 | §6 |
+| 屏幕旋转 | 页面与注入均旋转无关 | 无 |
+| 双 IME 冲突 | 手机侧 IME 组字 → 只发**最终文本**（不走键码） | 避免平板二次 IME 介入，语义干净 |
+
+## 8. 与 Apple TV 的对齐度
+
+| Apple TV 行为 | 本设计 | 判定 |
+|---|---|---|
+| 手机打字 → 目标设备实时出字 | 同 | ✅ 匹配 |
+| 手机侧免装软件 | 同（Safari） | ✅ 匹配 |
+| 目标设备免装软件 | 同（内置进 OPDTouchControl） | ✅ 匹配 |
+| 焦点触发系统通知推送 | 需 Apple 生态 + 推送通道 | ⚠️ 三期可选（AWDL + 自建推送） |
+| 同 iCloud 自动发现 | 用 PIN 替代 | ⚠️ 形态不同，效果等价 |
+| 触控板模式 | 同通道 + CGEvent 鼠标事件 | 🔜 二期 |
+
+## 9. 测试计划
+
+**Gate C（Red→Green，真源码）**
+- `tests/remote_proto_swift_test.swift` 直接编译生产 `OPDRemoteProto.swift`（同 `kbd_engine_swift_test.swift:1-7` 模式，禁抄写副本）。
+- 覆盖：text/key/combo 解码、PIN 校验、版本 fail-closed、超限拒绝、CJK round-trip、`usage` 名→码映射（USB HID v1.22 规范向量）、批量信封、注入计划保序。
+- 接线：`preflight_audit.py` `_run_swift`（`:1312`），照 `l10n_swift_test` 注册（`:1439-1444`）。
+- `check_pr_hygiene.py`：`.swift` SPDX + `tests/*_test.swift` 命名（`:175`）。
+
+**真机验收（pad-gui 规则，Act vs Assert 严格分离）**
+- 入口真实性：手机/替身浏览器打开**真实页面**输入 = 真实入口，无串口/IPC 后门。
+- 3 宿主：`TextEdit` + `Safari` + `Terminal`；密码框：`Terminal sudo` 提示（secure input ON）。
+- 证据：frame hash / 帧变化 + 进程态（`pid_drift == {}`、`new_ips == 0`、`smmu_err == 0`），无 0-10 自评分。
+- 两阶段：① **Mac Safari 当手机替身**打通全链（协议+注入，本机即验）② 真 iPhone 同热点实测（含 mDNS 兜底路径）。
+- 锁屏场景补测一次（会话在）。
+
+## 10. 文件级改动清单
+
+| 文件 | 动作 | 说明 |
+|---|---|---|
+| `tools/tablet/OPDTouchControl/OPDRemoteProto.swift` | **新增** | 纯 Codable 协议 + usage 映射（Gate C 真源码） |
+| `tools/tablet/OPDTouchControl/OPDRemoteServer.swift` | **新增** | NWListener + 最小 HTTP/1.1 响应 + mDNS 发布 + PIN/属主 + 状态回调 |
+| `tools/tablet/OPDTouchControl/OPDRemoteInjector.swift` | **新增** | 事件→注入计划（调 `OPDTouchBridge` + `NSPasteboard`） |
+| `tools/tablet/OPDTouchControl/Resources/OPDRemoteWeb/index.html` | **新增** | 手机页面（输入区 + Enter/方向/Cmd 键行 + PIN + 状态） |
+| `tools/tablet/OPDTouchControl/OPDSettingsViews.swift` | **修改** | 新增「手机键盘」Section（开关 + PIN + URL/IP + 状态）——模板 `:640-662` OTG Section |
+| `tools/tablet/OPDTouchControl/OPDLiquidGlassUI.swift` | **修改** | `remoteKeyboardActive` `@Published`（`:80` 旁）+ 两处静默判定 OR 入（`:741`/`:1291`） |
+| `tools/tablet/OPDTouchControl/OPDTouchControlWidget.swift`（可选） | **修改** | popover 状态指示「iPhone 正在输入」 |
+| `tools/tablet/OPDTouchControl/build_and_install.sh` | **修改** | swiftc 文件列表（`:43-65`）+ Resources 拷贝（`:27`） |
+| `tests/remote_proto_swift_test.swift` | **新增** | Gate C 真源码单测 |
+| `scripts/preflight_audit.py` | **修改** | `_run_swift` 接线（照 `:1439-1444`） |
+
+## 11. 里程碑与工作量
+
+| 里程碑 | 内容 | 估计 |
+|---|---|---|
+| M1 | 协议 + Gate C 单测（Red→Green） | 0.5 会话 |
+| M2 | 监听器 + 网页 + 注入桥接（Mac 替身全链打通） | 1 会话 |
+| M3 | 设置 UI + 状态指示 + 真机验收（3 宿主 + 密码框 + 锁屏） | 0.5–1 会话 |
+
+**总计 2–3 个工作会话**（传输层全新但薄；注入层全复用）。风险最高项：息屏唤醒（§7）、mDNS 兜底（已双通道对冲）。
+
+## 12. 决策记录（2026-12-30 已拍板）
+
+1. **PIN 形态**：✅ **固定可改** —— 设置页显示、可改；手机输一次存 Safari localStorage，之后免输。
+2. **手动接受模式**：✅ **默认关**（纯 PIN，体验同 Apple TV）；保留开关，可开。
+3. **MVP 范围**：✅ **锁屏场景纳入**（成本≈0，验收补测）；✅ **Android/iPad 同页兼容纳入**（零额外代码）；✅ **触控板放二期**（M3 后）。
+4. **默认端口**：✅ **固定 8765**（简单、可手输兜底），设置页可改。
+5. **开发分支**：✅ 独立分支 `phone-keyboard`（worktree `~/.local/share/opencode/worktree/43b108/phone-keyboard`），不污染主线；提交前走 pr-review 冷视角审查。
+6. **键盘让位**：✅ 手机输入时虚拟键盘不弹出（复用既有外部键盘静默策略，见 §4/§7）——原键盘零改动。

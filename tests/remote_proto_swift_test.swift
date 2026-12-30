@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// L1 Real-Source Swift Unit Test for tools/tablet/OPDTouchControl/OPDRemoteProto.swift.
+// Compiles the production protocol source directly (zero copied-code tests).
+//
+// Independent authority for expected vectors:
+//   - USB HID Usage Tables v1.22 (usb.org), Keyboard/Keypad page (0x07):
+//     a=0x04, d=0x07, z=0x1D, 1=0x1E, 0=0x27, enter=0x28, escape=0x29,
+//     backspace=0x2A, tab=0x2B, space=0x2C, home=0x4A, pageUp=0x4B,
+//     forwardDelete=0x4C, end=0x4D, pageDown=0x4E,
+//     rightArrow=0x4F, leftArrow=0x50, downArrow=0x51, upArrow=0x52.
+//   - board/opd2515/package/Opd2515KbdProto.h:67-70: kModLCtrl=1<<0, kModLShift=1<<1,
+//     kModLOpt=1<<2, kModLCmd=1<<3.
+//
+// Note: OPDRemoteProto's usage table mirrors OPDHidKey (Keyboard/OPDKeyboardLayout.swift:154+);
+// parity is enforced by the HID-spec vectors below plus review (OPDKeyboardLayout drags an
+// AppKit/AX dependency chain too heavy for a host unit test).
+
+import Foundation
+
+private var failures = 0
+
+private func check(_ cond: Bool, _ msg: String, file: String = #file, line: Int = #line) {
+    if !cond {
+        fputs("FAIL [\(file):\(line)] \(msg)\n", stderr)
+        failures += 1
+    }
+}
+
+private func data(_ json: String) -> Data { Data(json.utf8) }
+
+// MARK: - Usage mapping vs independent authorities
+
+private func testUsageMappingAgainstHIDSpec() {
+    // USB HID Usage Tables v1.22, Keyboard/Keypad page (0x07).
+    let spec: [(String, UInt8)] = [
+        ("a", 0x04), ("d", 0x07), ("z", 0x1D),
+        ("1", 0x1E), ("2", 0x1F), ("0", 0x27),
+        ("enter", 0x28), ("escape", 0x29), ("backspace", 0x2A), ("tab", 0x2B), ("space", 0x2C),
+        ("home", 0x4A), ("pageUp", 0x4B), ("forwardDelete", 0x4C), ("end", 0x4D), ("pageDown", 0x4E),
+        ("rightArrow", 0x4F), ("leftArrow", 0x50), ("downArrow", 0x51), ("upArrow", 0x52),
+    ]
+    for (name, expected) in spec {
+        check(OPDRemoteProto.usageToHIDCode(name) == expected,
+              "usage \(name) must equal HID spec 0x\(String(expected, radix: 16))")
+    }
+    check(OPDRemoteProto.usageToHIDCode("zzz") == nil, "unknown usage fails closed")
+}
+
+private func testModifierBits() {
+    // Opd2515KbdProto.h:67-70 (left-side modifiers).
+    check(OPDRemoteProto.modifierBits(["cmd"]) == 0x08, "cmd = kModLCmd 0x08")
+    check(OPDRemoteProto.modifierBits(["shift"]) == 0x02, "shift = kModLShift 0x02")
+    check(OPDRemoteProto.modifierBits(["opt"]) == 0x04, "opt = kModLOpt 0x04")
+    check(OPDRemoteProto.modifierBits(["ctrl"]) == 0x01, "ctrl = kModLCtrl 0x01")
+    check(OPDRemoteProto.modifierBits(["cmd", "shift"]) == 0x0A, "cmd+shift = 0x0A")
+    check(OPDRemoteProto.modifierBits([]) == 0, "empty mods = 0")
+    check(OPDRemoteProto.modifierBits(["fn"]) == nil, "unknown modifier fails closed")
+}
+
+private func testPinValidation() {
+    check(OPDRemoteProto.validatePin("1234"), "4-digit pin valid")
+    check(OPDRemoteProto.validatePin("123456"), "6-digit pin valid")
+    check(!OPDRemoteProto.validatePin("123"), "3-digit pin invalid")
+    check(!OPDRemoteProto.validatePin("1234567"), "7-digit pin invalid")
+    check(!OPDRemoteProto.validatePin("abcd"), "non-digit pin invalid")
+    check(!OPDRemoteProto.validatePin(""), "empty pin invalid")
+}
+
+// MARK: - Decode (single-event envelope)
+
+private func testDecodeSingleEvent() {
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"text","text":"hi"}"#))
+            == .success([.text("hi")]), "text event")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"key","usage":"enter"}"#))
+            == .success([.key("enter")]), "key event")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"combo","mods":["cmd"],"usage":"c"}"#))
+            == .success([.combo(["cmd"], "c")]), "combo event")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"combo","mods":[],"usage":"c"}"#))
+            == .success([.combo([], "c")]), "combo with empty mods")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"clear"}"#))
+            == .success([.clear]), "clear event")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"hello","pageVersion":3}"#))
+            == .success([.hello(pageVersion: 3)]), "hello event")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"ping"}"#))
+            == .success([.ping]), "ping event")
+    // CJK round-trip: final text must survive byte-exact (no key-code round trip).
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"text","text":"你好，世界 🎉"}"#))
+            == .success([.text("你好，世界 🎉")]), "CJK preserved")
+}
+
+private func testDecodeErrors() {
+    check(OPDRemoteProto.decode(data("{")) == .failure(.badJSON), "bad json")
+    check(OPDRemoteProto.decode(data(#"{"v":2,"pin":"1234","type":"clear"}"#))
+            == .failure(.unsupportedVersion(2)), "v=2 fail-closed")
+    check(OPDRemoteProto.decode(data(#"{"pin":"1234","type":"clear"}"#))
+            == .failure(.badVersion), "missing version fail-closed")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"123","type":"clear"}"#))
+            == .failure(.badPin), "bad pin")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234"}"#))
+            == .failure(.badEnvelope), "missing type")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"text"}"#))
+            == .failure(.badEnvelope), "text without payload")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"foo"}"#))
+            == .failure(.unknownType("foo")), "unknown type")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"key","usage":"fn"}"#))
+            == .failure(.unknownUsage("fn")), "unknown usage in key event")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"combo","mods":["fn"],"usage":"c"}"#))
+            == .failure(.unknownModifier("fn")), "unknown modifier in combo")
+    let over = String(repeating: "x", count: 4097)
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"text","text":"\#(over)"}"#))
+            == .failure(.oversizeText(4097)), "4097-byte text rejected")
+    let ok = String(repeating: "x", count: 4096)
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"text","text":"\#(ok)"}"#))
+            == .success([.text(ok)]), "4096-byte text accepted")
+}
+
+// MARK: - Decode (batch envelope)
+
+private func testDecodeBatch() {
+    let json = #"{"v":1,"pin":"1234","events":[{"type":"text","text":"a"},{"type":"key","usage":"enter"},{"type":"clear"}]}"#
+    check(OPDRemoteProto.decode(data(json))
+            == .success([.text("a"), .key("enter"), .clear]), "batch decodes in order")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","events":[]}"#))
+            == .success([]), "empty batch ok")
+    let pingEvent = #"{"type":"ping"}"#
+    let many = #"{"v":1,"pin":"1234","events":["# + Array(repeating: pingEvent, count: 65).joined(separator: ",") + #"]}"#
+    check(OPDRemoteProto.decode(data(many)) == .failure(.tooManyEvents(65)), "65 events rejected")
+    let manyOk = #"{"v":1,"pin":"1234","events":["# + Array(repeating: pingEvent, count: 64).joined(separator: ",") + #"]}"#
+    check(OPDRemoteProto.decode(data(manyOk)) == .success(Array(repeating: OPDRemoteEvent.ping, count: 64)), "64 events ok")
+}
+
+// MARK: - Injection plans
+
+private func testInjectionPlans() {
+    let plans = OPDRemoteProto.injectionPlans(for: [
+        .text("hi"), .key("enter"), .combo(["cmd"], "c"), .clear,
+    ])
+    check(plans == [
+        .typeText("hi"),
+        .keyPress(mods: 0, usage: 0x28),
+        .keyPress(mods: 0x08, usage: 0x06),
+        .clearAll,
+    ], "plans preserve order and codes")
+    check(OPDRemoteProto.injectionPlans(for: [.hello(pageVersion: 3), .ping]) == [], "hello/ping produce no plans")
+}
+
+@main
+struct RemoteProtoSwiftTestMain {
+    static func main() {
+        testUsageMappingAgainstHIDSpec()
+        testModifierBits()
+        testPinValidation()
+        testDecodeSingleEvent()
+        testDecodeErrors()
+        testDecodeBatch()
+        testInjectionPlans()
+
+        if failures > 0 {
+            fputs("\(failures) failure(s)\n", stderr)
+            exit(1)
+        }
+        print("PASS: remote_proto_swift_test (7/7 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + injection plans GREEN)")
+    }
+}
