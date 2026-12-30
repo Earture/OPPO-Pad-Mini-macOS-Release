@@ -11,35 +11,8 @@ import Carbon
 import Foundation
 import QuartzCore
 
-enum OPDInputContextKind: Int, Equatable, Sendable {
-    case normal = 0
-    case url = 1
-    case email = 2
-    case search = 3
-    case password = 4
-    case terminal = 5
-    case messaging = 6
-
-    var returnKeyLabel: String {
-        switch self {
-        case .url:       return OPDL10n.s(en: "Go", zh: "前往")
-        case .search:    return OPDL10n.s(en: "Search", zh: "搜索")
-        case .messaging: return OPDL10n.s(en: "Send", zh: "发送")
-        case .password, .email: return OPDL10n.s(en: "Done", zh: "完成")
-        case .terminal, .normal: return OPDL10n.s(en: "Return", zh: "换行")
-        }
-    }
-
-    var returnKeySymbol: String {
-        switch self {
-        case .url:       return "arrow.right"
-        case .search:    return "magnifyingglass"
-        case .messaging: return "paperplane.fill"
-        case .password, .email: return "checkmark"
-        case .terminal, .normal: return "return"
-        }
-    }
-}
+// M13: OPDInputContextKind + the pure suppression/tracker seams live in
+// Keyboard/OPDFocusPolicy.swift so the host tests compile the same source.
 
 @available(macOS 26.0, *)
 struct OPDFocusPerfContext {
@@ -85,7 +58,12 @@ final class OPDFocusMonitor {
     private var lastFocusedPID: pid_t = 0
     private var lastTapScreenLoc: NSPoint?
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
-    private(set) var lastInputContextKind: OPDInputContextKind = .normal
+    // M13 (audit item 5): the focus tracker is the authoritative observation
+    // state (focused hash / dismissal suppression / context kind). The phone /
+    // external-keyboard peer gates DISPLAY only, never this bookkeeping.
+    // `lastInputContextKind` mirrors it for external readers (OPDKeyboardPanel).
+    private var focusTracker = OPDFocusTracker()
+    var lastInputContextKind: OPDInputContextKind { focusTracker.contextKind }
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
     /// Side-channel broadcast (M7, §7): fires on every observed focus change,
     /// independent of the single-slot `onFocusedElementChanged` consumer
@@ -126,10 +104,8 @@ final class OPDFocusMonitor {
     private var pendingDoubleTapIsLocal: Bool = false
     private var doubleTapGeneration: UInt64 = 0
 
-    // Tracks manual dismissal on the current focused element so keyboard doesn't
-    // fight the user until focus changes or user explicitly taps back in the field.
-    private var currentFocusedHash: UInt = 0
-    private var suppressedElementHash: UInt = 0
+    // Manual-dismissal tracking on the current focused element (so the keyboard
+    // doesn't fight the user until focus changes) lives in focusTracker above.
     private var isStarted: Bool = false
 
     // Zero-TCC Secure Event Input rising-edge detector (catches SecurityAgent password
@@ -429,7 +405,7 @@ final class OPDFocusMonitor {
     }
 
     func noteManualDismiss() {
-        suppressedElementHash = currentFocusedHash
+        focusTracker.markManuallyDismissed()
         openedBySecureInput = false
         cancelPendingDebounces()
     }
@@ -553,7 +529,7 @@ final class OPDFocusMonitor {
             notifyFocusedElementChanged(.password)
             guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
             cancelSecureChecks()
-            if kbd.silenceOnExternalKeyboard && (bridge?.hasKeyboardPeer ?? false) { return }
+            if isDisplaySuppressed { return }
             guard !kbd.isVisible else { return }
             openedBySecureInput = true
             let now = CACurrentMediaTime()
@@ -571,7 +547,7 @@ final class OPDFocusMonitor {
             kbd.show(animated: true, perfContext: ctx)
         } else if prev && !nowSecure && openedBySecureInput {
             openedBySecureInput = false
-            if let kbd = keyboard, kbd.isVisible && currentFocusedHash == 0 {
+            if let kbd = keyboard, kbd.isVisible && focusTracker.focusedHash == 0 {
                 scheduleAutoHide()
             }
         }
@@ -604,7 +580,7 @@ final class OPDFocusMonitor {
 
         let switched = (pid != activePID)
         if switched {
-            suppressedElementHash = 0
+            focusTracker.clearSuppression()
         }
 
         // Fast path: query focused element FIRST so keyboard pops immediately
@@ -702,9 +678,7 @@ final class OPDFocusMonitor {
         }
         lastTapDownTime = timestamp
         lastTapScreenLoc = loc
-        if suppressedElementHash != 0 {
-            suppressedElementHash = 0
-        }
+        focusTracker.clearSuppression()
 
         let maxInterval = min(max(NSEvent.doubleClickInterval, 0.25), 0.60)
         let isDoubleTap = kbd.doubleTapToShowEnabled && doubleTapDetector.recordMouseDown(
@@ -796,10 +770,10 @@ final class OPDFocusMonitor {
         cancelDoubleTapBurst()
         hideWork?.cancel()
         hideWork = nil
-        suppressedElementHash = 0
+        focusTracker.clearSuppression()
         lastFocusedPID = ProcessInfo.processInfo.processIdentifier
         lastFocusedFrameInScreen = rectOnScreen
-        lastInputContextKind = .normal
+        focusTracker.adoptContext(.normal)
         let now = CACurrentMediaTime()
         let ctx = OPDFocusPerfContext(
             trigger: isFollowup ? "doubleTap_local_up" : "doubleTap_local",
@@ -821,9 +795,9 @@ final class OPDFocusMonitor {
             pendingDoubleTapUpCheck = false
             return
         }
-        if kbd.silenceOnExternalKeyboard && (bridge?.hasKeyboardPeer ?? false) {
+        if isDisplaySuppressed {
             pendingDoubleTapUpCheck = false
-            opdKbdPerfLog("[kbd-focus] dbltap skip: external keyboard")
+            opdKbdPerfLog("[kbd-focus] dbltap skip: keyboard peer active")
             return
         }
         if isSessionScreenLocked() {
@@ -1002,12 +976,11 @@ final class OPDFocusMonitor {
                 self.cancelDoubleTapBurst()
                 self.hideWork?.cancel()
                 self.hideWork = nil
-                self.suppressedElementHash = 0
-                self.currentFocusedHash = res.elemHash
+                self.focusTracker.adoptFocusedHash(res.elemHash)
                 self.lastFocusedElement = res.element
                 self.lastFocusedPID = res.pid
                 self.lastFocusedFrameInScreen = focusedAppKit
-                self.lastInputContextKind = res.inputContextKind
+                self.focusTracker.adoptContext(res.inputContextKind)
 
                 let ctx = OPDFocusPerfContext(
                     trigger: isFollowup ? "doubleTap_up" : "doubleTap",
@@ -1179,6 +1152,16 @@ final class OPDFocusMonitor {
         }
     }
 
+    /// M13 (audit item 5): the single DISPLAY-suppression decision (pure seam in
+    /// OPDFocusPolicy.swift, host-tested). Consulted by every show/hide site only —
+    /// the focus observation bookkeeping never asks this.
+    private var isDisplaySuppressed: Bool {
+        guard let kbd = keyboard else { return false }
+        return OPDFocusSuppressionPolicy.shouldSuppressAutoShow(
+            silenceOnExternalKeyboard: kbd.silenceOnExternalKeyboard,
+            hasKeyboardPeer: bridge?.hasKeyboardPeer ?? false)
+    }
+
     @discardableResult
     private func applyInspectionResult(
         _ res: OPDAXInspectionResult,
@@ -1187,9 +1170,16 @@ final class OPDFocusMonitor {
         allowHide: Bool
     ) -> Bool {
         guard let kbd = keyboard, kbd.autoPopupEnabled else { return false }
-        if kbd.silenceOnExternalKeyboard && (bridge?.hasKeyboardPeer ?? false) {
+        // M13 (audit item 5): the phone/external-keyboard peer gates DISPLAY only.
+        // Pre-refactor this early-returned ABOVE the bookkeeping, so while a phone
+        // session was active the focused hash / context kind froze and the M7
+        // focus-token side channel (onAnyFocusChanged) stopped firing — exactly
+        // when the phone was typing. Now the observation always runs; only the
+        // show/hide offers are screened by the suppression seam. Pending hides are
+        // cancelled while suppressed so a visible keyboard keeps its state (as before).
+        let suppressDisplay = isDisplaySuppressed
+        if suppressDisplay {
             cancelPendingDebounces()
-            return false
         }
 
         if res.editable {
@@ -1200,52 +1190,48 @@ final class OPDFocusMonitor {
             }
             lastFocusedElement = res.element
             lastFocusedPID = res.pid
-            lastInputContextKind = res.inputContextKind
             if !res.focusedFrameTopLeft.isEmpty, let scr = NSScreen.screens.first ?? NSScreen.main {
                 // Convert Quartz top-left AX coordinates -> AppKit bottom-left screen coordinates
                 lastFocusedFrameInScreen = opdQuartzToAppKitRect(res.focusedFrameTopLeft, primaryScreenMaxY: scr.frame.maxY)
             } else {
                 lastFocusedFrameInScreen = .zero
             }
-
-            if res.elemHash != currentFocusedHash {
-                if res.elemHash != suppressedElementHash {
-                    suppressedElementHash = 0
-                }
-                currentFocusedHash = res.elemHash
-                notifyFocusedElementChanged(res.inputContextKind)
+            let decision = focusTracker.applyEditable(elemHash: res.elemHash,
+                                                      kind: res.inputContextKind,
+                                                      suppressDisplay: suppressDisplay)
+            if decision.notifyContextChanged {
+                notifyFocusedElementChanged(decision.contextKind)
             }
-            if suppressedElementHash == res.elemHash {
-                return true
+            if decision.autoShow {
+                let ctx = OPDFocusPerfContext(
+                    trigger: trigger,
+                    pid: res.pid,
+                    role: res.role,
+                    tTapDown: lastTapDownTime,
+                    tEventStart: tStart,
+                    tAxFetchMs: res.tAxMs,
+                    tEditableMs: res.tEditMs,
+                    focusedFrameInScreen: lastFocusedFrameInScreen,
+                    inputContextKind: res.inputContextKind
+                )
+                triggerImmediateAutoShow(perfContext: ctx)
             }
-            let ctx = OPDFocusPerfContext(
-                trigger: trigger,
-                pid: res.pid,
-                role: res.role,
-                tTapDown: lastTapDownTime,
-                tEventStart: tStart,
-                tAxFetchMs: res.tAxMs,
-                tEditableMs: res.tEditMs,
-                focusedFrameInScreen: lastFocusedFrameInScreen,
-                inputContextKind: res.inputContextKind
-            )
-            triggerImmediateAutoShow(perfContext: ctx)
             return true
         } else {
             lastFocusedElement = nil
             lastFocusedPID = 0
             lastFocusedFrameInScreen = .zero
-            lastInputContextKind = .normal
-            if allowHide {
-                // Never auto-hide while Secure Event Input is active (Safari/WebKit password
-                // fields transiently fail AX editable checks while typing) or right after a
-                // keystroke on the virtual keyboard!
-                if IsSecureEventInputEnabled() || kbd.isTypingRecently {
-                    return false
-                }
-                currentFocusedHash = 0
-                suppressedElementHash = 0
-                notifyFocusedElementChanged(.normal)
+            // Never auto-hide while Secure Event Input is active (Safari/WebKit password
+            // fields transiently fail AX editable checks while typing) or right after a
+            // keystroke on the virtual keyboard! (secure/typing gates live in the seam)
+            let decision = focusTracker.applyNonEditable(allowHide: allowHide,
+                                                          secureEventInput: IsSecureEventInputEnabled(),
+                                                          typingRecently: kbd.isTypingRecently,
+                                                          suppressDisplay: suppressDisplay)
+            if decision.notifyContextChanged {
+                notifyFocusedElementChanged(decision.contextKind)
+            }
+            if decision.autoHide {
                 scheduleAutoHide()
             }
             return false
@@ -1411,7 +1397,7 @@ final class OPDFocusMonitor {
         tapFollowupWork?.cancel()
         tapFollowupWork = nil
         guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
-        if kbd.silenceOnExternalKeyboard && (bridge?.hasKeyboardPeer ?? false) { return }
+        if isDisplaySuppressed { return }
         if kbd.isVisible { return }
         lastAutoShowTime = CACurrentMediaTime()
         kbd.show(animated: true, perfContext: perfContext)

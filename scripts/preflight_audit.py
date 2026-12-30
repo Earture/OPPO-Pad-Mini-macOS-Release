@@ -1526,6 +1526,13 @@ def gate_c_host_unit_test(
             lambda: _run_swift("kbd_input_source_swift_test", [swift_source_policy, swift_source_policy_test])
         )
 
+    swift_focus_policy = kbd_dir / "OPDFocusPolicy.swift"
+    swift_focus_policy_test = ROOT / "tests/kbd_focus_policy_swift_test.swift"
+    if run_macos and swift_focus_policy.is_file() and swift_focus_policy_test.is_file():
+        jobs.append(
+            lambda: _run_swift("kbd_focus_policy_swift_test", [swift_l10n, swift_focus_policy, swift_focus_policy_test])
+        )
+
     swift_interact = ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift"
     swift_interact_test = ROOT / "tests/interaction_core_swift_test.swift"
     if run_macos and swift_interact.is_file() and swift_interact_test.is_file():
