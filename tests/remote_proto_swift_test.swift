@@ -226,6 +226,66 @@ private func testInjectionPlans() {
           "local toggle is a control event — no injection plans")
 }
 
+// MARK: - HTTP framing (M9, audit item 2 — same-source compile of OPDRemoteServer.swift)
+
+private func testFraming() {
+    func head(_ method: String, _ path: String, cl: String?) -> Data {
+        var s = "\(method) \(path) HTTP/1.1\r\nHost: x\r\n"
+        if let cl { s += "Content-Length: \(cl)\r\n" }
+        return Data((s + "\r\n").utf8)
+    }
+    // Complete GET (no body): the head marker alone completes it.
+    if case .complete(let r) = OPDRemoteServer.parseRequest(head("GET", "/status", cl: nil)) {
+        check(r.method == "GET" && r.path == "/status" && r.body.isEmpty, "complete GET parses")
+    } else { check(false, "complete GET parses") }
+
+    // Complete POST with an exact body.
+    let body = Data("{\"v\":1}".utf8)
+    var post = head("POST", "/event", cl: "\(body.count)")
+    post.append(body)
+    if case .complete(let r) = OPDRemoteServer.parseRequest(post) {
+        check(r.body == body, "complete POST body matches Content-Length")
+    } else { check(false, "complete POST body matches Content-Length") }
+
+    // Partial POST: incomplete (keep reading), never a partial-body route.
+    var short = head("POST", "/event", cl: "10")
+    short.append(Data("abc".utf8))
+    if case .incomplete = OPDRemoteServer.parseRequest(short) {
+        check(true, "partial POST is incomplete")
+    } else { check(false, "partial POST is incomplete") }
+
+    // RED→Green: Content-Length near Int64.max must NOT overflow-trap (pre-M9
+    // `headerEnd.upperBound + contentLength` trapped SIGTRAP before the PIN check).
+    if case .failure(let e) = OPDRemoteServer.parseRequest(head("POST", "/event", cl: "9223372036854775807")) {
+        check(e == .bodyTooLarge, "Int64.max Content-Length rejects, no trap")
+    } else { check(false, "Int64.max Content-Length rejects, no trap") }
+
+    // Negative / non-numeric / duplicate Content-Length all fail closed.
+    if case .failure(let e) = OPDRemoteServer.parseRequest(head("POST", "/event", cl: "-5")) {
+        check(e == .badContentLength, "negative Content-Length rejects")
+    } else { check(false, "negative Content-Length rejects") }
+    if case .failure(let e) = OPDRemoteServer.parseRequest(head("POST", "/event", cl: "abc")) {
+        check(e == .badContentLength, "non-numeric Content-Length rejects")
+    } else { check(false, "non-numeric Content-Length rejects") }
+    let dup = Data("POST /event HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello".utf8)
+    if case .failure(let e) = OPDRemoteServer.parseRequest(dup) {
+        check(e == .conflictingContentLength, "duplicate Content-Length rejects")
+    } else { check(false, "duplicate Content-Length rejects") }
+
+    // Body over cap rejects before any arithmetic; head over cap (no marker) too.
+    if case .failure(let e) = OPDRemoteServer.parseRequest(head("POST", "/event", cl: "\(OPDRemoteServer.bodyCap + 1)")) {
+        check(e == .bodyTooLarge, "over-cap Content-Length rejects")
+    } else { check(false, "over-cap Content-Length rejects") }
+    if case .failure(let e) = OPDRemoteServer.parseRequest(Data(repeating: 0x41, count: OPDRemoteServer.headCap + 1)) {
+        check(e == .headTooLarge, "over-cap head rejects")
+    } else { check(false, "over-cap head rejects") }
+
+    // Malformed request line (fewer than 2 parts) rejects.
+    if case .failure(let e) = OPDRemoteServer.parseRequest(Data("HTTP/1.1\r\n\r\n".utf8)) {
+        check(e == .badMethod, "malformed request line rejects")
+    } else { check(false, "malformed request line rejects") }
+}
+
 @main
 struct RemoteProtoSwiftTestMain {
     static func main() {
@@ -241,11 +301,12 @@ struct RemoteProtoSwiftTestMain {
         testStatusFocus()
         testPhoneURLReachability()
         testInjectionPlans()
+        testFraming()
 
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (12/12 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + phone URL reachability + injection plans GREEN)")
+        print("PASS: remote_proto_swift_test (13/13 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + phone URL reachability + injection plans + HTTP framing GREEN)")
     }
 }

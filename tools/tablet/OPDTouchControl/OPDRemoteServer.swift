@@ -73,6 +73,11 @@ public final class OPDRemoteServer {
     private var lastActivity: Date = .distantPast
     private var running = false
 
+    // M9 (audit item 2): framing caps + sanitized failure counters (server queue).
+    public static let headCap = 16 * 1024
+    public static let bodyCap = 256 * 1024
+    private var failureCounters: [String: Int] = [:]
+
     public var status: OPDRemoteStatus {
         queue.sync {
             OPDRemoteStatus(connected: ownerID != nil,
@@ -206,6 +211,70 @@ public final class OPDRemoteServer {
         onStatusChanged?()
     }
 
+    // MARK: HTTP framing (M9, audit item 2 — pure seam, host test compiles the same source)
+
+    public enum FramingError: String {
+        case headTooLarge, badUtf8, badMethod, badContentLength, conflictingContentLength, bodyTooLarge, truncated
+    }
+
+    public struct ParsedRequest {
+        public let method: String
+        public let path: String
+        public let contentLength: Int
+        public let body: Data
+    }
+
+    public enum ParseOutcome {
+        case incomplete
+        case complete(ParsedRequest)
+        case failure(FramingError)
+    }
+
+    /// One HTTP/1.1 framing parse (replaces the duplicated head parse in the old
+    /// requestComplete + route). Fail-closed: caps head/body before any arithmetic
+    /// and compares completeness by bytes remaining — never `offset + declaredLength`
+    /// — so a Content-Length near Int64.max cannot overflow-trap the process
+    /// (pre-M9: `headerEnd.upperBound + contentLength` trapped SIGTRAP before the
+    /// PIN check, killing the whole control app). Rejects negative, non-numeric and
+    /// duplicate Content-Length; returns `.incomplete` only while more bytes are
+    /// legitimately expected.
+    public static func parseRequest(_ buf: Data,
+                                    headCap: Int = OPDRemoteServer.headCap,
+                                    bodyCap: Int = OPDRemoteServer.bodyCap) -> ParseOutcome {
+        let marker = Data("\r\n\r\n".utf8)
+        guard let headerEnd = buf.range(of: marker) else {
+            return buf.count > headCap ? .failure(.headTooLarge) : .incomplete
+        }
+        guard headerEnd.lowerBound <= headCap else { return .failure(.headTooLarge) }
+        let headData = buf[buf.startIndex..<headerEnd.lowerBound]
+        guard let head = String(data: headData, encoding: .utf8) else { return .failure(.badUtf8) }
+        let lines = head.components(separatedBy: "\r\n")
+        let parts = (lines.first ?? "").split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard parts.count >= 2 else { return .failure(.badMethod) }
+        var contentLength = 0
+        var sawLength = false
+        for line in lines.dropFirst() {
+            if line.lowercased().hasPrefix("content-length:") {
+                if sawLength { return .failure(.conflictingContentLength) }
+                sawLength = true
+                let raw = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                guard let n = Int(raw), n >= 0 else { return .failure(.badContentLength) }
+                contentLength = n
+            }
+        }
+        guard contentLength <= bodyCap else { return .failure(.bodyTooLarge) }
+        let bodyStart = headerEnd.upperBound
+        guard buf.count - bodyStart >= contentLength else { return .incomplete }
+        let body = buf[bodyStart..<bodyStart + contentLength]
+        return .complete(ParsedRequest(method: String(parts[0]), path: String(parts[1]),
+                                       contentLength: contentLength, body: body))
+    }
+
+    private func noteFailure(_ err: FramingError) {
+        failureCounters[err.rawValue, default: 0] += 1
+        opdKbdPerfLog("[remote] framing failure \(err.rawValue) total=\(failureCounters[err.rawValue] ?? 0)")
+    }
+
     // MARK: HTTP
 
     private func handle(_ conn: NWConnection) {
@@ -223,84 +292,47 @@ public final class OPDRemoteServer {
 
     /// Accumulate bytes until a complete HTTP request is present. The phone's
     /// fetch() keeps the connection open, so `isComplete` only fires when the
-    /// client times out — routing must trigger on request completeness instead
-    /// (head marker + full Content-Length body).
+    /// client times out — routing triggers on request completeness instead. M9:
+    /// a single framing parse decides complete / failure / keep-reading; an EOF or
+    /// error before a complete request is a truncated reject (not a partial-body
+    /// route), and every failure category gets a sanitized counter.
     private func receive(_ conn: NWConnection, acc: Data) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, isComplete, error in
             var next = acc
             if let data { next.append(data) }
-            let complete = Self.requestComplete(next)
-            opdKbdPerfLog("[remote] recv bytes=\(data?.count ?? 0) total=\(next.count) isComplete=\(isComplete) err=\(error.map { String(describing: $0) } ?? "nil") requestComplete=\(complete)")
-            if isComplete || error != nil || next.count >= 512 * 1024 || complete {
-                self.route(conn, next)
-            } else {
-                self.receive(conn, acc: next)
+            switch Self.parseRequest(next) {
+            case .incomplete:
+                if isComplete || error != nil {
+                    self.noteFailure(.truncated)
+                    self.respond(conn, 400, "text/plain", Data("bad request".utf8))
+                } else {
+                    self.receive(conn, acc: next)
+                }
+            case .complete(let req):
+                self.route(conn, req)
+            case .failure(let err):
+                self.noteFailure(err)
+                self.respond(conn, 400, "text/plain", Data("bad request".utf8))
             }
         }
     }
 
-    private static func requestComplete(_ buf: Data) -> Bool {
-        let marker = Data("\r\n\r\n".utf8)
-        guard let headerEnd = buf.range(of: marker) else { return false }
-        let headData = buf[buf.startIndex..<headerEnd.lowerBound]
-        guard let head = String(data: headData, encoding: .utf8) else { return true }
-        let lines = head.components(separatedBy: "\r\n")
-        var contentLength = 0
-        for line in lines.dropFirst() {
-            if line.lowercased().hasPrefix("content-length:") {
-                contentLength = Int(line.dropFirst("content-length:".count)
-                    .trimmingCharacters(in: .whitespaces)) ?? 0
-            }
-        }
-        return buf.count >= headerEnd.upperBound + contentLength
-    }
+    /// M9: routes an already-parsed request (no second head parse). The body is
+    /// exactly the declared Content-Length bytes — a short body never reaches here
+    /// (framing returns `.incomplete` / `.truncated` first).
+    private func route(_ conn: NWConnection, _ req: ParsedRequest) {
+        opdKbdPerfLog("[remote] route \(req.method) \(req.path) body=\(req.body.count)")
 
-    private func route(_ conn: NWConnection, _ req: Data) {
-        let marker = Data("\r\n\r\n".utf8)
-        guard let headerEnd = req.range(of: marker) else {
-            respond(conn, 400, "text/plain", Data("bad request".utf8))
-            return
-        }
-        let headData = req[req.startIndex..<headerEnd.lowerBound]
-        let bodyData = req[headerEnd.upperBound...]
-        guard let head = String(data: headData, encoding: .utf8) else {
-            respond(conn, 400, "text/plain", Data("bad request".utf8))
-            return
-        }
-        let lines = head.components(separatedBy: "\r\n")
-        let parts = (lines.first ?? "").split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-        guard parts.count >= 2 else {
-            respond(conn, 400, "text/plain", Data("bad request".utf8))
-            return
-        }
-        let method = String(parts[0])
-        let path = String(parts[1])
-        var contentLength = 0
-        for line in lines.dropFirst() {
-            if line.lowercased().hasPrefix("content-length:") {
-                contentLength = Int(line.dropFirst("content-length:".count)
-                    .trimmingCharacters(in: .whitespaces)) ?? 0
-            }
-        }
-        let body: Data
-        if contentLength > 0 {
-            let end = min(bodyData.startIndex + contentLength, bodyData.endIndex)
-            body = bodyData.subdata(in: bodyData.startIndex..<end)
-        } else {
-            body = bodyData
-        }
-        opdKbdPerfLog("[remote] route \(method) \(path) body=\(body.count)")
-
-        if method == "GET" && (path == "/" || path.hasPrefix("/index.html")) {
+        if req.method == "GET" && (req.path == "/" || req.path.hasPrefix("/index.html")) {
             servePage(conn)
             return
         }
-        if method == "GET" && (path == "/status" || path.hasPrefix("/status?")) {
-            respond(conn, 200, "application/json", statusJSON(requestedOwner: Self.ownerParam(in: path)))
+        if req.method == "GET" && (req.path == "/status" || req.path.hasPrefix("/status?")) {
+            respond(conn, 200, "application/json", statusJSON(requestedOwner: Self.ownerParam(in: req.path)))
             return
         }
-        if method == "POST" && path == "/event" {
-            handleEvent(conn, body)
+        if req.method == "POST" && req.path == "/event" {
+            handleEvent(conn, req.body)
             return
         }
         respond(conn, 404, "text/plain", Data("not found".utf8))
