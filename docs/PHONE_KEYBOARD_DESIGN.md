@@ -40,9 +40,10 @@ App (Swift) ──OPDTouchBridge.sendKeyStateMods──▶ Feature Report 7 (kKb
 
 1. **平板**：设置 →「手机键盘」Section（新增，模板 = OTG 开关 `OPDSettingsViews.swift:640-662`）→ 开启监听 → 页面显示 **PIN + URL/IP**（mDNS `http://OPPO-Pad-Mini.local:8765/`，兜底 `http://<IP>:8765/`）。
 2. **手机**：Safari 打开该 URL → 首次要求输入 PIN → 页面就绪。
-3. **打字**：点页面输入区 → iOS 键盘弹出 → 逐字输入 → 页面把字符流 POST 到平板 → 平板前台出字；Enter/方向/Cmd 键行按物理键语义注入。
+3. **打字**：点页面输入区 → iOS 键盘弹出 → 逐字输入 → 页面把字符流 POST 到平板 → 平板前台出字；**手机键盘的 Return 键在页面 `keydown` 实时转发为平板 `enter` 键**（非按钮单独点击；IME 组字期间不转发，Enter = 确认候选）；方向/Cmd 键行按物理键语义注入。
 4. **状态**：平板 popover 显示「iPhone 正在输入 · 已连接」；断连自动恢复；第二台手机连入时按属主规则处理（§6）。
 5. **键盘让位**：会话激活期间虚拟键盘保持收起（与外接硬件键盘同一策略面）；会话结束自动恢复原行为 —— 不破坏原键盘。
+6. **模式切换开关**：页面顶部「手机键盘 ⇄ 本机触屏」一键切换 —— 切到本机时 `local:false` 释放属主（`peer=0`，虚拟键盘恢复，手机连接保留），切回时 `local:true` 即时重认；`/status` 的 `local` 位回显当前模式。
 
 ## 4. 架构
 
@@ -76,6 +77,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 | `combo` | `mods: ["cmd","shift",…]` + `usage: String` | `sendKeyStateMods(modBits, [code])` |
 | `clear` | — | `clearAllKeys`（断连/焦点切换兜底） |
 | `hello`/`ping` | 页面版本 + 能力 | 保活 + 版本协商 |
+| `local` | `active: Bool`（页面模式开关：`false` = 交还本机触屏，`true` = 恢复手机输入） | 控制事件 —— 服务器翻转属主/抑制位，无注入计划 |
 
 规则：
 - **fail-closed**：未知 `v`、未知 type、超限 → 400（对齐 `OPDAudioSettingsCore` 的 fail-closed 风格，`audio_settings_core_swift_test.swift:19-23` 的断言风格）。
@@ -86,7 +88,8 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 
 - **PIN**：设置页生成（默认 4 位随机，可改）；页面首次输入后存 Safari localStorage；错误 → 401 + 平板 toast 提示。量级同 AirDrop 配对码（同网明文 + 一次性口令，无 TLS）。
 - **单键盘属主**：先到先得；第二台手机连入 → 409「已有键盘在用」；平板可「接管」（旧端失效，新端接管）。
-- **手动接受模式**：默认**关**（纯 PIN，体验同 Apple TV）；可开 —— 平板弹 toast「iPhone 正在输入 · 接受/拒绝」，拒绝后该端 403。
+- **模式切换开关**：页面「手机键盘 ⇄ 本机触屏」→ `local` 控制事件（§5）：`false` 释放属主（保留连接，虚拟键盘恢复），`true` 重认属主；绕过手动接受门 —— 一键切回本机触屏，无需重连。
+- **手动接受模式**：默认**关**（纯 PIN，体验同 Apple TV）；可开 —— 页面状态卡内出现「Start typing」确认钮（接受前事件 403），按下后 `accepted` 置位、按钮隐藏。
 - **日志脱敏**：复用 `OPDLogSanitizer`（`tools/tablet/OPDTouchControl/OPDLogSanitizer.swift`）—— PIN 不入日志。
 - 无持久信任、无账号体系：关掉开关即全停。
 
@@ -121,7 +124,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 
 **Gate C（Red→Green，真源码）**
 - `tests/remote_proto_swift_test.swift` 直接编译生产 `OPDRemoteProto.swift`（同 `kbd_engine_swift_test.swift:1-7` 模式，禁抄写副本）。
-- 覆盖：text/key/combo 解码、PIN 校验、版本 fail-closed、超限拒绝、CJK round-trip、`usage` 名→码映射（USB HID v1.22 规范向量）、批量信封、注入计划保序。
+- 覆盖：text/key/combo 解码、PIN 校验、版本 fail-closed、超限拒绝、CJK round-trip、`usage` 名→码映射（USB HID v1.22 规范向量）、批量信封、`local` 切换事件（含缺 `active`/非 bool fail-closed）、注入计划保序（`local` 无注入）。
 - 接线：`preflight_audit.py` `_run_swift`（`:1312`），照 `l10n_swift_test` 注册（`:1439-1444`）。
 - `check_pr_hygiene.py`：`.swift` SPDX + `tests/*_test.swift` 命名（`:175`）。
 

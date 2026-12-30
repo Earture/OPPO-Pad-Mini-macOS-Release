@@ -46,6 +46,7 @@ public final class OPDRemoteServer {
     private var ownerID: String?
     private var ownerName: String = ""
     private var ownerAccepted: Bool = false
+    private var ownerLocalMode: Bool = false
     private var pageVersion: Int?
     private var lastActivity: Date = .distantPast
     private var running = false
@@ -144,6 +145,7 @@ public final class OPDRemoteServer {
         ownerID = nil
         ownerName = ""
         ownerAccepted = false
+        ownerLocalMode = false
         pageVersion = nil
         onEvents?([.clear])
         onActiveChanged?(false)
@@ -283,6 +285,7 @@ public final class OPDRemoteServer {
             "pageVersion": pageVersion ?? NSNull(),
             "manualAccept": manualAccept,
             "accepted": ownerAccepted,
+            "local": ownerLocalMode,
         ]
         return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
     }
@@ -305,11 +308,40 @@ public final class OPDRemoteServer {
         case .failure:
             respond(conn, 400, "application/json", errorJSON("bad_request"))
         case .success(let events):
+            // Phone ⇄ tablet mode toggle (page switch, §6): control event — releases or
+            // re-arms the owner session without dropping the connection, bypassing the
+            // manual-accept gate so switching back to the tablet's own keyboard is one tap.
+            if let toggle = events.compactMap({ event -> Bool? in
+                if case .local(let active) = event { return active }
+                return nil
+            }).first {
+                if !toggle {
+                    if ownerID != nil && owner != ownerID {
+                        respond(conn, 409, "application/json", errorJSON("owner_taken"))
+                        return
+                    }
+                    releaseOwnerLocked()   // hand back: peer released → tablet keyboard restored
+                } else if ownerID == nil {
+                    ownerID = owner.isEmpty ? "anon" : owner
+                    ownerName = name.isEmpty ? "Phone" : name
+                    ownerAccepted = !manualAccept
+                    onActiveChanged?(true)
+                } else if owner != ownerID {
+                    respond(conn, 409, "application/json", errorJSON("owner_taken"))
+                    return
+                }
+                ownerLocalMode = !toggle   // sticky: tablet mode survives the owner release
+                lastActivity = Date()
+                onStatusChanged?()
+                respond(conn, 200, "application/json", statusJSON())
+                return
+            }
             // Owner claim: first authenticated device owns the keyboard (single-owner, §6).
             if ownerID == nil {
                 ownerID = owner.isEmpty ? "anon" : owner
                 ownerName = name.isEmpty ? "Phone" : name
                 ownerAccepted = !manualAccept
+                ownerLocalMode = false
                 onActiveChanged?(true)
             } else if owner != ownerID {
                 respond(conn, 409, "application/json", errorJSON("owner_taken"))

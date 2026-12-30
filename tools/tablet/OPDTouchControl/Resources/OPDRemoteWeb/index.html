@@ -18,14 +18,19 @@
   .row button:active { background: #e5e5ea; }
   #pin { width: 96px; font-size: 17px; padding: 8px; border-radius: 10px; border: 1px solid #c7c7cc; }
   .hidden { display: none; }
-  #acceptBanner { background: #ff9500; color: #fff; border-radius: 12px; padding: 12px; margin-bottom: 10px; display: flex; gap: 10px; align-items: center; }
-  #acceptBanner button { flex: 0 0 auto; padding: 10px 14px; font-size: 15px; border-radius: 10px; border: none; background: #fff; color: #ff9500; font-weight: 600; }
+  #acceptBtn { margin-top: 10px; padding: 10px 16px; font-size: 15px; border-radius: 10px; border: none; background: #ff9500; color: #fff; font-weight: 600; }
+  .modeRow { display: flex; gap: 8px; margin-bottom: 12px; }
+  .modeBtn { flex: 1; padding: 12px 8px; font-size: 15px; border-radius: 12px; border: 1px solid #c7c7cc; background: #fff; color: inherit; font-weight: 600; }
+  .modeBtn.active { background: #007aff; border-color: #007aff; color: #fff; }
+  #localHint { background: #e8e8ed; border-radius: 12px; padding: 10px 12px; font-size: 14px; margin-bottom: 10px; color: #3a3a3c; }
+  @media (prefers-color-scheme: dark) { .modeBtn { background: #2c2c2e; color: #f5f5f7; } .modeBtn.active { background: #0a84ff; border-color: #0a84ff; } #localHint { background: #2c2c2e; color: #e5e5ea; } }
 </style>
 </head>
 <body>
   <div class="card">
     <h1>OPPO Pad Mini — phone keyboard</h1>
     <div id="status">connecting…</div>
+    <button id="acceptBtn" class="hidden">Start typing</button>
   </div>
 
   <div id="pinCard" class="card hidden">
@@ -34,12 +39,12 @@
     <button id="pinBtn" style="margin-left:8px;padding:8px 14px;font-size:15px;border-radius:10px">Pair</button>
   </div>
 
-  <div id="acceptBanner" class="hidden">
-    <span>The tablet is waiting for you to accept</span>
-    <button id="acceptBtn">Start typing</button>
-  </div>
-
   <div class="card">
+    <div class="modeRow">
+      <button id="modePhone" class="modeBtn active">手机键盘 · Phone</button>
+      <button id="modeLocal" class="modeBtn">本机触屏 · Tablet</button>
+    </div>
+    <div id="localHint" class="hidden">本机触屏模式 — 平板虚拟键盘已恢复，手机输入暂停</div>
     <textarea id="pad" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Type here — text lands in the tablet's focused field"></textarea>
     <div class="row">
       <button data-key="enter">⏎</button>
@@ -73,12 +78,37 @@
   var statusEl = document.getElementById("status");
   var pinCard = document.getElementById("pinCard");
   var pinInput = document.getElementById("pin");
-  var acceptBanner = document.getElementById("acceptBanner");
+  var acceptBtn = document.getElementById("acceptBtn");
   var connected = false;
   var manualAccept = false;
   var accepted = false;
   var sent = "";            // last text acknowledged by the tablet
   var pushTimer = null;
+  var localMode = false;    // phone ⇄ tablet switch (server `local` bit is truth)
+  var modePending = false;  // a toggle POST is in flight — don't let the poll clobber it
+  var modePhoneBtn = document.getElementById("modePhone");
+  var modeLocalBtn = document.getElementById("modeLocal");
+  var localHint = document.getElementById("localHint");
+
+  function setModeUI() {
+    modePhoneBtn.classList.toggle("active", !localMode);
+    modeLocalBtn.classList.toggle("active", localMode);
+    localHint.classList.toggle("hidden", !localMode);
+    pad.disabled = localMode;
+    document.querySelectorAll(".row button").forEach(function (b) { b.disabled = localMode; });
+  }
+
+  function switchMode(phone) {
+    var currentlyPhone = !localMode;
+    if (phone === currentlyPhone) return;   // already in the requested mode
+    localMode = !phone;
+    modePending = true;
+    setModeUI();
+    send([{ type: "local", active: phone }], function () { modePending = false; });
+  }
+
+  modePhoneBtn.addEventListener("click", function () { switchMode(true); });
+  modeLocalBtn.addEventListener("click", function () { switchMode(false); });
 
   var owner = localStorage.getItem("opdOwner");
   if (!owner) {
@@ -103,7 +133,14 @@
           connected = true;
           if (pin) localStorage.setItem("opdPin", pin);
           pinCard.classList.add("hidden");
-          setStatus("connected · " + (j.events || events.length) + " events", "ok");
+          if (j.local !== undefined) {
+            localMode = !!j.local;
+            modePending = false;
+            setModeUI();
+            setStatus(localMode ? "tablet mode — phone typing paused" : "connected", "ok");
+          } else {
+            setStatus("connected · " + (j.events || events.length) + " events", "ok");
+          }
           if (cb) cb(true);
         } else if (r.status === 401) {
           pinCard.classList.remove("hidden");
@@ -147,6 +184,21 @@
   });
   pad.addEventListener("compositionend", pushText);
 
+  // Phone-keyboard Enter (Return) syncs in real time as the tablet's Enter key —
+  // no separate button click. preventDefault keeps the phone buffer clean so the
+  // text-delta tracker never double-sends a newline. IME composition is excluded
+  // (Enter there confirms candidates, not a keypress). The pending text debounce
+  // is flushed first so the Enter always lands AFTER the text it terminates.
+  pad.addEventListener("keydown", function (e) {
+    if (e.isComposing) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      clearTimeout(pushTimer);
+      pushText();
+      send([{ type: "key", usage: "enter" }], null);
+    }
+  });
+
   document.querySelectorAll("button[data-key]").forEach(function (b) {
     b.addEventListener("click", function () {
       var usage = b.getAttribute("data-key");
@@ -176,12 +228,19 @@
         connected = !!s.connected;
         manualAccept = !!s.manualAccept;
         accepted = !!s.accepted;
-        if (connected) {
-          setStatus("connected · " + (s.owner || "phone"), "ok");
-        } else {
-          setStatus("waiting for phone…", "");
+        if (!modePending && s.local !== undefined) {
+          localMode = !!s.local;
+          setModeUI();
         }
-        acceptBanner.classList.toggle("hidden", !(manualAccept && !accepted));
+        if (connected) {
+          setStatus(localMode ? "tablet mode — phone typing paused" : "connected · " + (s.owner || "phone"), localMode ? "" : "ok");
+        } else {
+          setStatus(localMode ? "tablet mode — phone typing paused" : (pin ? "waiting for phone…" : "enter pairing code to connect"), "");
+          // Fresh visitor (no stored PIN): expose the pairing card so zero-install
+          // pairing works on first visit — not only after a 401.
+          if (!pin) pinCard.classList.remove("hidden");
+        }
+        acceptBtn.classList.toggle("hidden", !(manualAccept && !accepted));
         if (s.pageVersion && s.pageVersion !== PAGE_VERSION) {
           setStatus("page version mismatch (tablet " + s.pageVersion + ")", "err");
         }

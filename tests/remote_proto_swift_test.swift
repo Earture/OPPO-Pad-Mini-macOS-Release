@@ -129,6 +129,19 @@ private func testDecodeBatch() {
     check(OPDRemoteProto.decode(data(manyOk)) == .success(Array(repeating: OPDRemoteEvent.ping, count: 64)), "64 events ok")
 }
 
+// MARK: - Phone ⇄ tablet mode toggle (local event)
+
+private func testLocalToggle() {
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"local","active":false}"#))
+            == .success([.local(active: false)]), "local:false hands the keyboard back to the tablet")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"local","active":true}"#))
+            == .success([.local(active: true)]), "local:true re-arms phone typing")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"local"}"#))
+            == .failure(.badEnvelope), "local without active fails closed")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"local","active":"yes"}"#))
+            == .failure(.badEnvelope), "local with non-bool active fails closed")
+}
+
 // MARK: - Injection plans
 
 private func testInjectionPlans() {
@@ -142,6 +155,8 @@ private func testInjectionPlans() {
         .clearAll,
     ], "plans preserve order and codes")
     check(OPDRemoteProto.injectionPlans(for: [.hello(pageVersion: 3), .ping]) == [], "hello/ping produce no plans")
+    check(OPDRemoteProto.injectionPlans(for: [.local(active: false), .local(active: true)]) == [],
+          "local toggle is a control event — no injection plans")
 }
 
 @main
@@ -153,12 +168,13 @@ struct RemoteProtoSwiftTestMain {
         testDecodeSingleEvent()
         testDecodeErrors()
         testDecodeBatch()
+        testLocalToggle()
         testInjectionPlans()
 
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (7/7 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + injection plans GREEN)")
+        print("PASS: remote_proto_swift_test (8/8 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + injection plans GREEN)")
     }
 }

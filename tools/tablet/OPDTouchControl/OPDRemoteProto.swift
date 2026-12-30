@@ -30,6 +30,10 @@ public enum OPDRemoteEvent: Equatable, Sendable {
     case hello(pageVersion: Int)
     /// Keep-alive.
     case ping
+    /// Phone ⇄ tablet mode switch (page toggle): `active=false` hands the keyboard
+    /// back to the tablet's own touch + virtual keyboard; `active=true` re-arms
+    /// phone typing. Control event — no injection plan (server flips owner state).
+    case local(active: Bool)
 }
 
 // MARK: - Errors (fail-closed)
@@ -160,6 +164,9 @@ public enum OPDRemoteProto {
             return .success(.hello(pageVersion: pageVersion))
         case "ping":
             return .success(.ping)
+        case "local":
+            guard let active = obj["active"] as? Bool else { return .failure(.badEnvelope) }
+            return .success(.local(active: active))
         default:
             return .failure(.unknownType(type))
         }
@@ -181,7 +188,7 @@ public enum OPDRemoteProto {
                 plans.append(.keyPress(mods: modifierBits(mods) ?? 0, usage: usageToHIDCode(usage) ?? 0))
             case .clear:
                 plans.append(.clearAll)
-            case .hello, .ping:
+            case .hello, .ping, .local:
                 break
             }
         }
