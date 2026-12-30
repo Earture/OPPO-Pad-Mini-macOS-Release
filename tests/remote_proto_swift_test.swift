@@ -142,6 +142,17 @@ private func testLocalToggle() {
             == .failure(.badEnvelope), "local with non-bool active fails closed")
 }
 
+// MARK: - Settings port field formatting (spec vector)
+
+private func testPortFormatting() {
+    // The settings Port field binds an Int through SwiftUI `.number`, which
+    // applies locale thousands grouping (en_US: 8765 → "8,765" — the reported
+    // bug). The field must opt out with `.grouping(.never)` so the port reads
+    // exactly as typed.
+    check(IntegerFormatStyle<Int>.number.grouping(.never).format(8765) == "8765",
+          "grouping(.never) renders the port without thousands separators")
+}
+
 // MARK: - Injection plans
 
 private func testInjectionPlans() {
@@ -169,12 +180,13 @@ struct RemoteProtoSwiftTestMain {
         testDecodeErrors()
         testDecodeBatch()
         testLocalToggle()
+        testPortFormatting()
         testInjectionPlans()
 
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (8/8 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + injection plans GREEN)")
+        print("PASS: remote_proto_swift_test (9/9 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + injection plans GREEN)")
     }
 }

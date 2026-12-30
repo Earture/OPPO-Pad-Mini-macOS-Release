@@ -40,7 +40,7 @@ App (Swift) ──OPDTouchBridge.sendKeyStateMods──▶ Feature Report 7 (kKb
 
 1. **平板**：设置 →「手机键盘」Section（新增，模板 = OTG 开关 `OPDSettingsViews.swift:640-662`）→ 开启监听 → 页面显示 **PIN + URL/IP**（mDNS `http://OPPO-Pad-Mini.local:8765/`，兜底 `http://<IP>:8765/`）。
 2. **手机**：Safari 打开该 URL → 首次要求输入 PIN → 页面就绪。
-3. **打字**：点页面输入区 → iOS 键盘弹出 → 逐字输入 → 页面把字符流 POST 到平板 → 平板前台出字；**手机键盘的 Return 键在页面 `keydown` 实时转发为平板 `enter` 键**（非按钮单独点击；IME 组字期间不转发，Enter = 确认候选）；方向/Cmd 键行按物理键语义注入。
+3. **打字**：点页面输入区 → iOS 键盘弹出 → 逐字输入 → 页面把字符流 POST 到平板 → 平板前台出字；**手机键盘的 Return 与 Backspace（删除）键在页面 `keydown` 实时转发为平板 `enter` / `backspace` 键**（非按钮单独点击；待发送文本与键事件合并进同一请求，服务器按序解码；IME 组字期间不转发，Enter = 确认候选）；方向/Cmd 键行按物理键语义注入。
 4. **状态**：平板 popover 显示「iPhone 正在输入 · 已连接」；断连自动恢复；第二台手机连入时按属主规则处理（§6）。
 5. **键盘让位**：会话激活期间虚拟键盘保持收起（与外接硬件键盘同一策略面）；会话结束自动恢复原行为 —— 不破坏原键盘。
 6. **模式切换开关**：页面顶部「手机键盘 ⇄ 本机触屏」一键切换 —— 切到本机时 `local:false` 释放属主（`peer=0`，虚拟键盘恢复，手机连接保留），切回时 `local:true` 即时重认；`/status` 的 `local` 位回显当前模式。
@@ -87,7 +87,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 ## 6. 安全与属主模型
 
 - **PIN**：设置页生成（默认 4 位随机，可改）；页面首次输入后存 Safari localStorage；错误 → 401 + 平板 toast 提示。量级同 AirDrop 配对码（同网明文 + 一次性口令，无 TLS）。
-- **单键盘属主**：先到先得；第二台手机连入 → 409「已有键盘在用」；平板可「接管」（旧端失效，新端接管）。
+- **单键盘属主 + 自动接管**：先到先得；**第二台手机用正确 PIN 连入 → 自动接管**（旧端被顶替：保持按键释放、页面 `you:"other"` 显示「另一台手机正在输入 — 输入配对码拿回」，点 Pair 一键取回）。`/status?owner=<id>` 回 `you: "owner"|"other"|"none"`（页面身份 = sessionStorage 每标签页一个会话）；平板设置页保留「接管键盘」按钮（全量释放）。
 - **模式切换开关**：页面「手机键盘 ⇄ 本机触屏」→ `local` 控制事件（§5）：`false` 释放属主（保留连接，虚拟键盘恢复），`true` 重认属主；绕过手动接受门 —— 一键切回本机触屏，无需重连。
 - **手动接受模式**：默认**关**（纯 PIN，体验同 Apple TV）；可开 —— 页面状态卡内出现「Start typing」确认钮（接受前事件 403），按下后 `accepted` 置位、按钮隐藏。
 - **日志脱敏**：复用 `OPDLogSanitizer`（`tools/tablet/OPDTouchControl/OPDLogSanitizer.swift`）—— PIN 不入日志。
@@ -105,7 +105,8 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 | 登录前 loginwindow | **不可用**（用户级 agent 未运行） | 明示边界；三期若需要 = 系统 daemon 或 OPDUnlock 集成 |
 | 密码框 | HID 路径抗 secure input（锁屏键盘实证）；粘贴入密码框系统允许 | 真机验证一次（Terminal `sudo` 提示 = secure input ON 现场） |
 | 息屏唤醒 | **风险项**：HID 键事件是否唤醒显示待验证 | 若不醒 → 补 wake 通道（内核已有 idle-lock 通知机制可参照） |
-| 多手机同网 | 单属主 + 接管 | §6 |
+| 多手机同网 | 单属主 + 自动接管（后连的正确 PIN 顶替先连的；旧端一键取回） | §6 |
+| 多平板同网段 | 每平板独立监听 + 独立属主；mDNS 实例名带每平板 4-hex 标识（`OPPO-Pad-Mini Keyboard (xxxx)`），`/status` 回 `tablet` 位，页面显示 `tablet · xxxx`；设置页提示用本机 IP 精确指向（mDNS 名可能重复） | §6 |
 | 屏幕旋转 | 页面与注入均旋转无关 | 无 |
 | 双 IME 冲突 | 手机侧 IME 组字 → 只发**最终文本**（不走键码） | 避免平板二次 IME 介入，语义干净 |
 
@@ -172,3 +173,5 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 4. **默认端口**：✅ **固定 8765**（简单、可手输兜底），设置页可改。
 5. **开发分支**：✅ 独立分支 `phone-keyboard`（worktree `~/.local/share/opencode/worktree/43b108/phone-keyboard`），不污染主线；提交前走 pr-review 冷视角审查。
 6. **键盘让位**：✅ 手机输入时虚拟键盘不弹出（复用既有外部键盘静默策略，见 §4/§7）——原键盘零改动。
+7. **双手机抢占**：✅ **后连的正确 PIN 自动接管**（旧端被顶替，页面一键取回）—— 2026-12-30 用户拍板。
+8. **多平板同网段**：✅ 每平板独立属主 + mDNS 实例名带 4-hex 标识 + 设置页 IP 精确指向提示。

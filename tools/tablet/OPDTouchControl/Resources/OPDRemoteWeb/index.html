@@ -12,6 +12,7 @@
   h1 { font-size: 18px; margin: 0 0 8px; }
   #status { font-size: 13px; color: #6e6e73; }
   #status.ok { color: #34c759; } #status.err { color: #ff3b30; }
+  .cap { font-size: 12px; color: #8e8e93; margin-top: 4px; }
   textarea { width: 100%; min-height: 96px; font-size: 17px; border-radius: 12px; border: 1px solid #c7c7cc; padding: 10px; box-sizing: border-box; resize: vertical; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
   .row button { flex: 1 1 auto; min-width: 62px; padding: 12px 8px; font-size: 15px; border-radius: 12px; border: 1px solid #c7c7cc; background: #fff; color: inherit; }
@@ -30,6 +31,7 @@
   <div class="card">
     <h1>OPPO Pad Mini — phone keyboard</h1>
     <div id="status">connecting…</div>
+    <div id="tabletCap" class="cap"></div>
     <button id="acceptBtn" class="hidden">Start typing</button>
   </div>
 
@@ -82,6 +84,8 @@
   var connected = false;
   var manualAccept = false;
   var accepted = false;
+  var you = "none";       // server truth via /status?owner=: "owner" | "other" | "none"
+  var displaced = false;  // another phone holds the keyboard (takeover, §6)
   var sent = "";            // last text acknowledged by the tablet
   var pushTimer = null;
   var localMode = false;    // phone ⇄ tablet switch (server `local` bit is truth)
@@ -90,12 +94,15 @@
   var modeLocalBtn = document.getElementById("modeLocal");
   var localHint = document.getElementById("localHint");
 
-  function setModeUI() {
+  function refreshUI() {
+    var locked = localMode || displaced;
+    pad.disabled = locked;
+    document.querySelectorAll(".row button").forEach(function (b) { b.disabled = locked; });
+    modePhoneBtn.disabled = displaced;
+    modeLocalBtn.disabled = displaced;
     modePhoneBtn.classList.toggle("active", !localMode);
     modeLocalBtn.classList.toggle("active", localMode);
-    localHint.classList.toggle("hidden", !localMode);
-    pad.disabled = localMode;
-    document.querySelectorAll(".row button").forEach(function (b) { b.disabled = localMode; });
+    localHint.classList.toggle("hidden", !localMode || displaced);
   }
 
   function switchMode(phone) {
@@ -103,17 +110,20 @@
     if (phone === currentlyPhone) return;   // already in the requested mode
     localMode = !phone;
     modePending = true;
-    setModeUI();
+    refreshUI();
     send([{ type: "local", active: phone }], function () { modePending = false; });
   }
 
   modePhoneBtn.addEventListener("click", function () { switchMode(true); });
   modeLocalBtn.addEventListener("click", function () { switchMode(false); });
 
-  var owner = localStorage.getItem("opdOwner");
+  // Per-tab session identity: two tabs / two phones = two sessions, which is
+  // what the server's single-owner takeover keys off (§6). sessionStorage
+  // survives reloads of the same tab; the PIN stays in localStorage.
+  var owner = sessionStorage.getItem("opdOwner");
   if (!owner) {
     owner = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-    localStorage.setItem("opdOwner", owner);
+    sessionStorage.setItem("opdOwner", owner);
   }
   var pin = localStorage.getItem("opdPin") || "";
 
@@ -133,10 +143,16 @@
           connected = true;
           if (pin) localStorage.setItem("opdPin", pin);
           pinCard.classList.add("hidden");
+          if (events[0] && events[0].type === "hello") {
+            // Pairing accepted → this session holds the keyboard now (no poll wait).
+            displaced = false;
+            you = "owner";
+            refreshUI();
+          }
           if (j.local !== undefined) {
             localMode = !!j.local;
             modePending = false;
-            setModeUI();
+            refreshUI();
             setStatus(localMode ? "tablet mode — phone typing paused" : "connected", "ok");
           } else {
             setStatus("connected · " + (j.events || events.length) + " events", "ok");
@@ -147,7 +163,14 @@
           setStatus("wrong PIN", "err");
           if (cb) cb(false);
         } else if (r.status === 409) {
-          setStatus("another phone is typing", "err");
+          // Displaced by another phone (takeover, §6): lock the pad, offer
+          // one-tap re-pair with the stored code.
+          displaced = true;
+          you = "other";
+          refreshUI();
+          setStatus("another phone is typing — enter pairing code to take back", "err");
+          pinInput.value = pin;
+          pinCard.classList.remove("hidden");
           if (cb) cb(false);
         } else if (r.status === 403) {
           setStatus("waiting for accept", "err");
@@ -184,18 +207,37 @@
   });
   pad.addEventListener("compositionend", pushText);
 
-  // Phone-keyboard Enter (Return) syncs in real time as the tablet's Enter key —
-  // no separate button click. preventDefault keeps the phone buffer clean so the
-  // text-delta tracker never double-sends a newline. IME composition is excluded
-  // (Enter there confirms candidates, not a keypress). The pending text debounce
-  // is flushed first so the Enter always lands AFTER the text it terminates.
+  // Real-time key sync — Enter (Return) and Backspace (delete) forward as the
+  // tablet's own keys, no separate button click. The pending text debounce is
+  // flushed in the SAME request so the key always lands AFTER the text it
+  // terminates/edits (the server decodes batch events in order — no cross-
+  // request race). preventDefault keeps the phone buffer under our control so
+  // the text-delta tracker never double-sends; Backspace shrinks the buffer
+  // locally so the phone mirror stays in step with the tablet. IME composition
+  // is excluded (the key confirms/edits candidates there, not a keypress).
+  function sendKeyRealtime(usage, sliceBuffer) {
+    clearTimeout(pushTimer);
+    var before = pad.value;
+    var after = sliceBuffer ? before.slice(0, -1) : before;
+    if (sliceBuffer) pad.value = after;
+    var events = [];
+    if (before.length && before.indexOf(sent) === 0 && before.length > sent.length) {
+      events.push({ type: "text", text: before.slice(sent.length) });   // flush pending typed text
+    } else if (before.length && before !== sent) {
+      events.push({ type: "clear" }, { type: "text", text: before });   // edited buffer: reset + retype
+    }
+    events.push({ type: "key", usage: usage });
+    send(events, function (ok) { if (ok) sent = after; });
+  }
+
   pad.addEventListener("keydown", function (e) {
     if (e.isComposing) return;
     if (e.key === "Enter") {
       e.preventDefault();
-      clearTimeout(pushTimer);
-      pushText();
-      send([{ type: "key", usage: "enter" }], null);
+      sendKeyRealtime("enter", false);
+    } else if (e.key === "Backspace") {
+      e.preventDefault();
+      sendKeyRealtime("backspace", true);
     }
   });
 
@@ -203,6 +245,7 @@
     b.addEventListener("click", function () {
       var usage = b.getAttribute("data-key");
       var combo = b.getAttribute("data-combo");
+      if (usage === "backspace" && !combo) { sendKeyRealtime("backspace", true); return; }
       var evt = combo ? { type: "combo", mods: [combo], usage: usage } : { type: "key", usage: usage };
       send([evt], null);
     });
@@ -222,25 +265,33 @@
   });
 
   function refresh() {
-    fetch("/status")
+    fetch("/status?owner=" + encodeURIComponent(owner))
       .then(function (r) { return r.json(); })
       .then(function (s) {
         connected = !!s.connected;
         manualAccept = !!s.manualAccept;
         accepted = !!s.accepted;
+        you = s.you || "none";
+        displaced = you === "other";
+        document.getElementById("tabletCap").textContent = s.tablet ? "tablet · " + s.tablet : "";
         if (!modePending && s.local !== undefined) {
           localMode = !!s.local;
-          setModeUI();
         }
-        if (connected) {
+        refreshUI();
+        if (displaced) {
+          setStatus("another phone is typing — enter pairing code to take back", "err");
+          pinInput.value = pin;
+          pinCard.classList.remove("hidden");
+        } else if (connected) {
           setStatus(localMode ? "tablet mode — phone typing paused" : "connected · " + (s.owner || "phone"), localMode ? "" : "ok");
+          pinCard.classList.add("hidden");
         } else {
           setStatus(localMode ? "tablet mode — phone typing paused" : (pin ? "waiting for phone…" : "enter pairing code to connect"), "");
           // Fresh visitor (no stored PIN): expose the pairing card so zero-install
           // pairing works on first visit — not only after a 401.
           if (!pin) pinCard.classList.remove("hidden");
         }
-        acceptBtn.classList.toggle("hidden", !(manualAccept && !accepted));
+        acceptBtn.classList.toggle("hidden", !(manualAccept && !accepted && you === "owner"));
         if (s.pageVersion && s.pageVersion !== PAGE_VERSION) {
           setStatus("page version mismatch (tablet " + s.pageVersion + ")", "err");
         }

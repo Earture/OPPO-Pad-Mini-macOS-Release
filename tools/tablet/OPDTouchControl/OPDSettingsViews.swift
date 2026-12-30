@@ -219,7 +219,7 @@ struct OPDKeyboardSettingsView: View {
                 HStack {
                     Text(OPDL10n.s(en: "Port", zh: "端口"))
                     Spacer()
-                    TextField(OPDL10n.s(en: "Port", zh: "端口"), value: $store.remotePort, format: .number)
+                    TextField(OPDL10n.s(en: "Port", zh: "端口"), value: $store.remotePort, format: .number.grouping(.never))
                         .frame(width: 96)
                         .multilineTextAlignment(.center)
                 }
@@ -238,6 +238,9 @@ struct OPDKeyboardSettingsView: View {
                             .monospaced()
                             .textSelection(.enabled)
                     }
+                    Text(OPDL10n.s(en: "This tablet · \(store.remoteServer.tabletID) — several tablets on one network? Open the IP URL of the tablet you mean (the mDNS name can collide)", zh: "本机 · \(store.remoteServer.tabletID) —— 多台平板同一网段？请用目标平板上方的本机 IP 打开（mDNS 名称可能重复）"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     HStack {
                         Label(store.remoteConnected ? OPDL10n.s(en: "\(store.remoteOwnerName) is typing", zh: "\(store.remoteOwnerName) 正在输入") : OPDL10n.s(en: "Waiting for a phone…", zh: "等待手机连接…"),
                               systemImage: store.remoteConnected ? "link" : "antenna.radiowaves.left.and.right")

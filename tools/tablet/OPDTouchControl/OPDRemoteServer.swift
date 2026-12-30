@@ -29,6 +29,21 @@ public final class OPDRemoteServer {
     public var port: UInt16 = 8765
     public var manualAccept: Bool = false
 
+    /// Per-tablet identity (persisted random 4-hex, stable across launches):
+    /// disambiguates several tablets on one LAN segment — mDNS instance name
+    /// + `/status` `tablet` bit (§7 of the design doc).
+    public let tabletID: String = OPDRemoteServer.loadTabletID()
+
+    private static func loadTabletID() -> String {
+        let key = "OPDRemoteTabletID"
+        if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
+            return existing
+        }
+        let id = String(format: "%04x", Int.random(in: 0...0xFFFF))
+        UserDefaults.standard.set(id, forKey: key)
+        return id
+    }
+
     // MARK: Callbacks (fired on the internal serial queue)
 
     /// Authenticated event batch → injector (OPDRemoteProto.injectionPlans).
@@ -132,9 +147,11 @@ public final class OPDRemoteServer {
 
     private func publishMDNSLocked() {
         guard mdns == nil else { return }
+        // Unique instance name: several tablets on one segment must not publish
+        // an identical mDNS name (§7).
         let svc = NetService(domain: "local.",
                              type: "_opdremote._tcp",
-                             name: "OPPO-Pad-Mini Keyboard",
+                             name: "OPPO-Pad-Mini Keyboard (\(tabletID))",
                              port: Int32(port))
         mdns = svc
         svc.publish()
@@ -149,6 +166,22 @@ public final class OPDRemoteServer {
         pageVersion = nil
         onEvents?([.clear])
         onActiveChanged?(false)
+    }
+
+    /// Takeover (§6): displace the current owner and claim for a different
+    /// session. Releases the old owner's held keys; the active flag stays 1
+    /// across the swap (a phone still owns the keyboard — no hide/show blip).
+    private func takeoverLocked(owner: String, name: String) {
+        ownerID = nil
+        ownerName = ""
+        ownerAccepted = false
+        pageVersion = nil
+        ownerLocalMode = false
+        onEvents?([.clear])
+        ownerID = owner.isEmpty ? "anon" : owner
+        ownerName = name.isEmpty ? "Phone" : name
+        ownerAccepted = !manualAccept
+        onActiveChanged?(true)
     }
 
     private func scheduleIdleWatchdog() {
@@ -255,8 +288,8 @@ public final class OPDRemoteServer {
             servePage(conn)
             return
         }
-        if method == "GET" && path == "/status" {
-            respond(conn, 200, "application/json", statusJSON())
+        if method == "GET" && (path == "/status" || path.hasPrefix("/status?")) {
+            respond(conn, 200, "application/json", statusJSON(requestedOwner: Self.ownerParam(in: path)))
             return
         }
         if method == "POST" && path == "/event" {
@@ -277,7 +310,24 @@ public final class OPDRemoteServer {
         respond(conn, 200, "text/html; charset=utf-8", data)
     }
 
-    private func statusJSON() -> Data {
+    /// `?owner=<id>` — the page identifies itself (sessionStorage per tab) so
+    /// /status can answer `you`: "owner" | "other" | "none" (§6). Owner ids are
+    /// `p` + base36, so no percent-decoding is needed.
+    private static func ownerParam(in path: String) -> String? {
+        let q = path.dropFirst("/status".count)
+        guard q.hasPrefix("?") else { return nil }
+        for pair in q.dropFirst().split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if kv.count == 2 && kv[0] == "owner" { return String(kv[1]) }
+        }
+        return nil
+    }
+
+    private func statusJSON(requestedOwner: String? = nil) -> Data {
+        var you: Any = NSNull()
+        if ownerID != nil {
+            you = (requestedOwner ?? "") == ownerID ? "owner" : "other"
+        }
         let obj: [String: Any] = [
             "protocol": OPDRemoteProto.protocolVersion,
             "connected": ownerID != nil,
@@ -286,6 +336,8 @@ public final class OPDRemoteServer {
             "manualAccept": manualAccept,
             "accepted": ownerAccepted,
             "local": ownerLocalMode,
+            "you": you,
+            "tablet": tabletID,
         ]
         return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
     }
@@ -327,16 +379,20 @@ public final class OPDRemoteServer {
                     ownerAccepted = !manualAccept
                     onActiveChanged?(true)
                 } else if owner != ownerID {
-                    respond(conn, 409, "application/json", errorJSON("owner_taken"))
-                    return
+                    // Two phones: the later session re-arms → take over (§6).
+                    takeoverLocked(owner: owner, name: name)
                 }
                 ownerLocalMode = !toggle   // sticky: tablet mode survives the owner release
                 lastActivity = Date()
                 onStatusChanged?()
-                respond(conn, 200, "application/json", statusJSON())
+                respond(conn, 200, "application/json", statusJSON(requestedOwner: owner))
                 return
             }
-            // Owner claim: first authenticated device owns the keyboard (single-owner, §6).
+            // Owner claim: single-owner with takeover (§6). The first authenticated
+            // device owns the keyboard; a LATER device presenting the same PIN takes
+            // over — the previous phone is displaced automatically (held keys
+            // released; its page reports `you: "other"` and re-enters the PIN to
+            // get back). No 409 dead-end for the second phone.
             if ownerID == nil {
                 ownerID = owner.isEmpty ? "anon" : owner
                 ownerName = name.isEmpty ? "Phone" : name
@@ -344,8 +400,7 @@ public final class OPDRemoteServer {
                 ownerLocalMode = false
                 onActiveChanged?(true)
             } else if owner != ownerID {
-                respond(conn, 409, "application/json", errorJSON("owner_taken"))
-                return
+                takeoverLocked(owner: owner, name: name)
             }
             if accept { ownerAccepted = true }
             lastActivity = Date()
