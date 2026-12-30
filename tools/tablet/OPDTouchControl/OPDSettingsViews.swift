@@ -261,6 +261,26 @@ struct OPDKeyboardSettingsView: View {
                             }
                         }
                     }
+                    // M11 (audit item 1): manual accept is a TABLET-side decision —
+                    // the phone page no longer carries an "accept" button; the phone
+                    // waits here until this tablet approves (or revokes) the session.
+                    if store.remoteConnected && store.remoteManualAccept {
+                        HStack {
+                            Label(store.remoteAccepted
+                                    ? OPDL10n.s(en: "\(store.remoteOwnerName) accepted — typing enabled", zh: "\(store.remoteOwnerName) 已接受 — 输入已启用")
+                                    : OPDL10n.s(en: "Waiting for your accept", zh: "等待你接受"),
+                                  systemImage: store.remoteAccepted ? "checkmark.circle.fill" : "hourglass")
+                                .foregroundStyle(store.remoteAccepted ? .green : .orange)
+                            Spacer()
+                            Button(store.remoteAccepted ? OPDL10n.s(en: "Revoke", zh: "撤回") : OPDL10n.s(en: "Approve", zh: "接受")) {
+                                if store.remoteAccepted {
+                                    store.remoteServer.revokeOwner()
+                                } else {
+                                    store.remoteServer.approveOwner()
+                                }
+                            }
+                        }
+                    }
                     // M10 (audit item 3): real listener state — the toggle above
                     // is intent; this line is what the listener actually is.
                     if !store.remoteListenerRunning {

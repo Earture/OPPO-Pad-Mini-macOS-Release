@@ -333,6 +333,50 @@ private func testLifecycleGeneration() {
     check(!s.isRunning, "current-generation teardown stops the listener")
 }
 
+// MARK: - M11 (audit item 1): owner routing + bad-PIN rate limit
+
+private func testOwnerDecision() {
+    // No owner: the first authenticated device claims the keyboard (hello or not
+    // — nobody gets displaced, so no re-pair ritual is needed).
+    check(OPDRemoteServer.ownerDecision(currentOwner: nil, requester: "p1", hasHello: true) == .claim,
+          "no owner + hello → claim")
+    check(OPDRemoteServer.ownerDecision(currentOwner: nil, requester: "p1", hasHello: false) == .claim,
+          "no owner without hello → claim (nothing to displace)")
+    // Same session: keeps typing (hello or not — no self-takeover).
+    check(OPDRemoteServer.ownerDecision(currentOwner: "p1", requester: "p1", hasHello: false) == .sameOwner,
+          "same session, no hello → sameOwner")
+    check(OPDRemoteServer.ownerDecision(currentOwner: "p1", requester: "p1", hasHello: true) == .sameOwner,
+          "same session re-hello → sameOwner")
+    // Different session + explicit hello (re-pair) → takeover.
+    check(OPDRemoteServer.ownerDecision(currentOwner: "p1", requester: "p2", hasHello: true) == .takeover,
+          "different session + hello → takeover")
+    // Different session without hello (stale page state) → 409 owner_taken.
+    check(OPDRemoteServer.ownerDecision(currentOwner: "p1", requester: "p2", hasHello: false) == .ownerTaken,
+          "different session without hello → ownerTaken (re-pair prompt)")
+}
+
+private func testRateLimit() {
+    let now = Date()
+    let limit = 5
+    let window: TimeInterval = 60
+    // 4 attempts inside the window → allowed.
+    let four = [now, now.addingTimeInterval(-10), now.addingTimeInterval(-20), now.addingTimeInterval(-30)]
+    check(!OPDRemoteServer.isThrottled(four, now: now, limit: limit, window: window),
+          "4 attempts < limit 5 → allowed")
+    // 5 attempts inside the window → throttled.
+    let five = four + [now.addingTimeInterval(-40)]
+    check(OPDRemoteServer.isThrottled(five, now: now, limit: limit, window: window),
+          "5 attempts inside the window → throttled")
+    // Attempts older than the window do not count.
+    let mixed = [now.addingTimeInterval(-61), now.addingTimeInterval(-70)] + four
+    check(!OPDRemoteServer.isThrottled(mixed, now: now, limit: limit, window: window),
+          "6 attempts, 2 outside the 60 s window → allowed")
+    // Boundary: exactly `window` seconds old is outside the window.
+    let boundary = four + [now.addingTimeInterval(-window)]
+    check(!OPDRemoteServer.isThrottled(boundary, now: now, limit: limit, window: window),
+          "attempt exactly 60 s old is outside the window → allowed")
+}
+
 @main
 struct RemoteProtoSwiftTestMain {
     static func main() {
@@ -351,11 +395,13 @@ struct RemoteProtoSwiftTestMain {
         testFraming()
         testLifecycleStop()
         testLifecycleGeneration()
+        testOwnerDecision()
+        testRateLimit()
 
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (15/15 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + phone URL reachability + injection plans + HTTP framing + lifecycle stop + lifecycle generation GREEN)")
+        print("PASS: remote_proto_swift_test (17/17 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + phone URL reachability + injection plans + HTTP framing + lifecycle stop + lifecycle generation + owner decision + bad-PIN rate limit GREEN)")
     }
 }

@@ -98,6 +98,12 @@ public final class OPDRemoteServer {
     public static let maxConnections = 4
     public static let connReadTimeout: TimeInterval = 30
 
+    // M11 (audit item 1): bad-PIN brute-force guard — per-owner sliding window
+    // (5 failures / 60 s), then 403 rate_limited until the window slides.
+    public static let badPinLimit = 5
+    public static let badPinWindow: TimeInterval = 60
+    private var badPinAttempts: [String: [Date]] = [:]
+
     // M9 (audit item 2): framing caps + sanitized failure counters (server queue).
     public static let headCap = 16 * 1024
     public static let bodyCap = 256 * 1024
@@ -124,6 +130,29 @@ public final class OPDRemoteServer {
             self.ownerAccepted = false
             self.pageVersion = nil
             self.onEvents?([.clear])
+            self.onActiveChanged?(false)
+            self.onStatusChanged?()
+        }
+    }
+
+    /// Manual-accept authority (M11, audit item 1): the TABLET decides — the
+    /// phone's envelope no longer carries an `accept` field. Approve enables
+    /// typing (keyboard suppression flips on); revoke pauses it. Both are no-ops
+    /// without a live owner or in the wrong state (idempotent).
+    public func approveOwner() {
+        queue.async { [weak self] in
+            guard let self, self.ownerID != nil, !self.ownerAccepted else { return }
+            self.ownerAccepted = true
+            self.lastActivity = Date()
+            self.onActiveChanged?(true)
+            self.onStatusChanged?()
+        }
+    }
+
+    public func revokeOwner() {
+        queue.async { [weak self] in
+            guard let self, self.ownerID != nil, self.ownerAccepted else { return }
+            self.ownerAccepted = false
             self.onActiveChanged?(false)
             self.onStatusChanged?()
         }
@@ -264,6 +293,49 @@ public final class OPDRemoteServer {
         svc.publish()
     }
 
+    // MARK: Owner routing (M11, audit item 1 — pure seams; the host test compiles
+    // the same source)
+
+    public enum OwnerDecision: Equatable {
+        case claim      // nobody owns the keyboard — the first authenticated device claims
+        case takeover   // a different session re-pairs with an explicit hello
+        case sameOwner  // the holder keeps typing (hello or not)
+        case ownerTaken // different session without hello — stale page, re-pair prompt
+    }
+
+    /// Owner changes happen ONLY through an explicit `.hello` (pairing / re-pair)
+    /// or the tablet-side take-over button: a different session arriving without
+    /// hello is a stale page state → 409 owner_taken, never a silent takeover by
+    /// whoever happens to POST last (pre-M11: any authenticated request claimed /
+    /// took over, so a stale tab could steal the keyboard mid-typing).
+    public static func ownerDecision(currentOwner: String?, requester: String, hasHello: Bool) -> OwnerDecision {
+        guard let current = currentOwner else { return .claim }
+        if requester == current { return .sameOwner }
+        return hasHello ? .takeover : .ownerTaken
+    }
+
+    /// Bad-PIN sliding-window guard: `limit` failures inside `window` seconds
+    /// throttle the owner key; attempts at or older than the window edge do not
+    /// count. Pure seam (host test: boundary + window-slide vectors).
+    public static func isThrottled(_ attempts: [Date], now: Date, limit: Int, window: TimeInterval) -> Bool {
+        attempts.filter { now.timeIntervalSince($0) < window }.count >= limit
+    }
+
+    /// Claim the keyboard for a freshly authenticated session (M11): with manual
+    /// accept ON the owner starts UNACCEPTED — the tablet confirms via
+    /// approveOwner(); pre-M11 the phone's envelope carried an `accept` field the
+    /// server honoured, i.e. the phone decided its own admission.
+    private func claimLocked(owner: String, name: String) {
+        ownerID = owner.isEmpty ? "anon" : owner
+        ownerName = name.isEmpty ? "Phone" : name
+        ownerAccepted = !manualAcceptLocked
+        ownerLocalMode = false
+        // The keyboard goes active only once the session is actually accepted —
+        // pre-M11: onActiveChanged?(true) fired at claim, suppressing the
+        // tablet's virtual keyboard before any human approved the phone.
+        onActiveChanged?(ownerAccepted)
+    }
+
     private func releaseOwnerLocked() {
         guard ownerID != nil else { return }
         ownerID = nil
@@ -288,7 +360,9 @@ public final class OPDRemoteServer {
         ownerID = owner.isEmpty ? "anon" : owner
         ownerName = name.isEmpty ? "Phone" : name
         ownerAccepted = !manualAcceptLocked
-        onActiveChanged?(true)
+        // M11 (audit item 1): active only once the session is accepted (manual
+        // accept ON → the tablet approves first; pre-M11: always true at takeover).
+        onActiveChanged?(ownerAccepted)
     }
 
     /// Generation-guarded (M10): a watchdog armed under a superseded generation
@@ -516,13 +590,25 @@ public final class OPDRemoteServer {
             respond(conn, 400, "application/json", errorJSON("bad_request"))
             return
         }
+        let owner = ((envelope["owner"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+        let name = ((envelope["name"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+
+        // M11 (audit item 1): bad-PIN rate limit BEFORE the compare — 5 failures
+        // per owner per 60 s window, then 403 rate_limited until the window slides.
+        let pinKey = owner.isEmpty ? "anon" : owner
+        let now = Date()
+        var recent = (badPinAttempts[pinKey] ?? []).filter { now.timeIntervalSince($0) < Self.badPinWindow }
+        if Self.isThrottled(recent, now: now, limit: Self.badPinLimit, window: Self.badPinWindow) {
+            respond(conn, 403, "application/json", errorJSON("rate_limited"))
+            return
+        }
         guard pin == pinLocked else {
+            recent.append(now)
+            badPinAttempts[pinKey] = recent
             respond(conn, 401, "application/json", errorJSON("bad_pin"))
             return
         }
-        let owner = ((envelope["owner"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
-        let name = ((envelope["name"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
-        let accept = (envelope["accept"] as? Bool) == true
+        badPinAttempts[pinKey] = nil // success clears the session's debt
 
         switch OPDRemoteProto.decode(body) {
         case .failure:
@@ -531,24 +617,28 @@ public final class OPDRemoteServer {
             // Phone ⇄ tablet mode toggle (page switch, §6): control event — releases or
             // re-arms the owner session without dropping the connection, bypassing the
             // manual-accept gate so switching back to the tablet's own keyboard is one tap.
+            let hasHello = events.contains { event in
+                if case .hello = event { return true }
+                return false
+            }
             if let toggle = events.compactMap({ event -> Bool? in
                 if case .local(let active) = event { return active }
                 return nil
             }).first {
-                if !toggle {
-                    if ownerID != nil && owner != ownerID {
+                switch Self.ownerDecision(currentOwner: ownerID, requester: owner, hasHello: hasHello) {
+                case .claim:
+                    if toggle { claimLocked(owner: owner, name: name) } // free keyboard re-armed
+                case .sameOwner:
+                    if !toggle { releaseOwnerLocked() } // hand back: peer released → tablet keyboard restored
+                case .takeover:
+                    guard toggle else {
                         respond(conn, 409, "application/json", errorJSON("owner_taken"))
                         return
                     }
-                    releaseOwnerLocked()   // hand back: peer released → tablet keyboard restored
-                } else if ownerID == nil {
-                    ownerID = owner.isEmpty ? "anon" : owner
-                    ownerName = name.isEmpty ? "Phone" : name
-                    ownerAccepted = !manualAcceptLocked
-                    onActiveChanged?(true)
-                } else if owner != ownerID {
-                    // Two phones: the later session re-arms → take over (§6).
                     takeoverLocked(owner: owner, name: name)
+                case .ownerTaken:
+                    respond(conn, 409, "application/json", errorJSON("owner_taken"))
+                    return
                 }
                 ownerLocalMode = !toggle   // sticky: tablet mode survives the owner release
                 lastActivity = Date()
@@ -556,21 +646,22 @@ public final class OPDRemoteServer {
                 respond(conn, 200, "application/json", statusJSON(requestedOwner: owner))
                 return
             }
-            // Owner claim: single-owner with takeover (§6). The first authenticated
-            // device owns the keyboard; a LATER device presenting the same PIN takes
-            // over — the previous phone is displaced automatically (held keys
-            // released; its page reports `you: "other"` and re-enters the PIN to
-            // get back). No 409 dead-end for the second phone.
-            if ownerID == nil {
-                ownerID = owner.isEmpty ? "anon" : owner
-                ownerName = name.isEmpty ? "Phone" : name
-                ownerAccepted = !manualAcceptLocked
-                ownerLocalMode = false
-                onActiveChanged?(true)
-            } else if owner != ownerID {
+            // Owner routing (M11, audit item 1): the keyboard changes hands ONLY
+            // through an explicit `.hello` (pairing / re-pair) or the tablet-side
+            // take-over button — a different session without hello is a stale page
+            // state → 409 owner_taken (the page shows the re-pair card), never a
+            // silent takeover by whoever happens to POST last.
+            switch Self.ownerDecision(currentOwner: ownerID, requester: owner, hasHello: hasHello) {
+            case .claim:
+                claimLocked(owner: owner, name: name)
+            case .takeover:
                 takeoverLocked(owner: owner, name: name)
+            case .sameOwner:
+                break
+            case .ownerTaken:
+                respond(conn, 409, "application/json", errorJSON("owner_taken"))
+                return
             }
-            if accept { ownerAccepted = true }
             lastActivity = Date()
             // M10 crash fix: handleEvent runs ON the server queue (every accepted
             // connection is started with `conn.start(queue: queue)`), so this read

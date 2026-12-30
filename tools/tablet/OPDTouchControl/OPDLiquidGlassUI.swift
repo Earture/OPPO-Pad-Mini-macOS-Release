@@ -90,16 +90,34 @@ final class TouchControlStore: ObservableObject {
     @Published var remoteEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(remoteEnabled, forKey: Self.prefRemoteEnabled)
+            // M11 (audit item 1): first enable with no stored PIN → generate a
+            // random 4-digit code once (remotePin's didSet persists it), so the
+            // shipped default "1234" is never the live secret.
+            if remoteEnabled && UserDefaults.standard.string(forKey: Self.prefRemotePin) == nil {
+                remotePin = String(format: "%04d", Int.random(in: 0...9999))
+            }
             remoteServer.enabled = remoteEnabled
             if remoteEnabled { remoteServer.start() } else { remoteServer.stop() }
         }
     }
     @Published var remotePin: String = "1234" {
         didSet {
-            UserDefaults.standard.set(remotePin, forKey: Self.prefRemotePin)
+            // M11 (audit item 1): invalid PINs revert to the last valid one (the
+            // server would reject every request anyway); the initial prefs load
+            // suppresses persistence so loading never rewrites the stored value.
+            guard OPDRemoteProto.validatePin(remotePin) else {
+                remotePin = remoteLastValidPin
+                return
+            }
+            remoteLastValidPin = remotePin
+            if !suppressRemotePinPersist {
+                UserDefaults.standard.set(remotePin, forKey: Self.prefRemotePin)
+            }
             remoteServer.pin = remotePin
         }
     }
+    private var remoteLastValidPin = "1234"
+    private var suppressRemotePinPersist = false
     @Published var remotePort: Int = 8765 {
         didSet {
             UserDefaults.standard.set(remotePort, forKey: Self.prefRemotePort)
@@ -115,6 +133,9 @@ final class TouchControlStore: ObservableObject {
     }
     @Published var remoteKeyboardActive: Bool = false
     @Published var remoteConnected: Bool = false
+    // M11 (audit item 1): manual-accept state — the TABLET approves/revokes each
+    // phone session; the settings section shows the approve/revoke control.
+    @Published var remoteAccepted: Bool = false
     @Published var remoteOwnerName: String = ""
     // M10 (audit item 3): real listener state for the settings page — the toggle
     // reflects what the listener actually is (running / failed), not just intent.
@@ -265,6 +286,7 @@ final class TouchControlStore: ObservableObject {
             Task { @MainActor in
                 let s = self.remoteServer.status
                 self.remoteConnected = s.connected
+                self.remoteAccepted = s.accepted
                 self.remoteOwnerName = s.ownerName
                 self.remoteListenerRunning = s.running
                 self.remoteListenerFailure = s.failure
@@ -283,9 +305,14 @@ final class TouchControlStore: ObservableObject {
             Task { @MainActor in self?.bumpRemoteFocusToken() }
         }
         bumpRemoteFocusToken()
+        // M11: the initial load must not rewrite persisted prefs — remotePin's
+        // didSet would re-store the loaded value (suppressed here); the flag is
+        // re-armed BEFORE remoteEnabled so a first-enable random PIN persists.
+        suppressRemotePinPersist = true
         remotePin = UserDefaults.standard.string(forKey: Self.prefRemotePin) ?? "1234"
         remotePort = max(1, min(65535, UserDefaults.standard.object(forKey: Self.prefRemotePort) as? Int ?? 8765))
         remoteManualAccept = UserDefaults.standard.bool(forKey: Self.prefRemoteManualAccept)
+        suppressRemotePinPersist = false
         remoteEnabled = UserDefaults.standard.bool(forKey: Self.prefRemoteEnabled)
         bridge.start()
         syncFromBridge()
