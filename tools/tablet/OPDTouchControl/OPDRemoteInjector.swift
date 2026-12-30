@@ -17,13 +17,38 @@ public final class OPDRemoteInjector {
     private let bridge: OPDTouchBridge
     private let queue = DispatchQueue(label: "com.opd.remote.injector")
 
+    /// M10: bounded backlog cap (see `execute`).
+    public static let maxQueuedPlans = 64
+    private var queuedPlans = 0
+    private var droppedBatches = 0
+
     public init(bridge: OPDTouchBridge) {
         self.bridge = bridge
     }
 
-    public func execute(_ plans: [OPDRemoteInjectionPlan]) {
+public func execute(_ plans: [OPDRemoteInjectionPlan]) {
         guard !plans.isEmpty else { return }
-        queue.async { self.run(plans) }
+        queue.async {
+            // M10 (audit item 3): bounded backlog. Remote typing is best-effort
+            // real-time input — when the bridge is slow, dropping the incoming
+            // batch beats building an unbounded backlog that types stale text
+            // seconds later (the page keeps its own serial queue, M12).
+            guard self.queuedPlans + plans.count <= Self.maxQueuedPlans else {
+                self.droppedBatches += 1
+                opdKbdPerfLog("[remote-inject] drop queued=\(self.queuedPlans) incoming=\(plans.count) droppedTotal=\(self.droppedBatches)")
+                return
+            }
+            self.queuedPlans += plans.count
+            self.run(plans)
+            self.queuedPlans -= plans.count
+        }
+    }
+
+    /// M10: block until everything already queued has been injected — the store
+    /// shutdown path drains the server's `.clear` release before the HID bridge
+    /// goes down.
+    public func drain() {
+        queue.sync {}
     }
 
     private func run(_ plans: [OPDRemoteInjectionPlan]) {

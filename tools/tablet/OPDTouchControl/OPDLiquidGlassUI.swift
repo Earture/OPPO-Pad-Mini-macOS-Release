@@ -116,6 +116,10 @@ final class TouchControlStore: ObservableObject {
     @Published var remoteKeyboardActive: Bool = false
     @Published var remoteConnected: Bool = false
     @Published var remoteOwnerName: String = ""
+    // M10 (audit item 3): real listener state for the settings page — the toggle
+    // reflects what the listener actually is (running / failed), not just intent.
+    @Published var remoteListenerRunning: Bool = false
+    @Published var remoteListenerFailure: String?
 
     var onRemoteKeyboardActive: ((Bool) -> Void)?
 
@@ -262,6 +266,8 @@ final class TouchControlStore: ObservableObject {
                 let s = self.remoteServer.status
                 self.remoteConnected = s.connected
                 self.remoteOwnerName = s.ownerName
+                self.remoteListenerRunning = s.running
+                self.remoteListenerFailure = s.failure
             }
         }
         // M7 (§7): focus-token sources — app activation (always-on, zero
@@ -286,8 +292,14 @@ final class TouchControlStore: ObservableObject {
     }
 
     func stop() {
-        bridge.stop()
+        // M10 (audit item 3): stop the server FIRST — its synchronous stop
+        // invalidates listener generations, cancels live connections and
+        // releases the owner with a `.clear` injection; the drain lets those
+        // released keys land before the HID bridge goes down (pre-M10:
+        // bridge.stop() ran first, so the release raced a dead bridge).
         remoteServer.stop()
+        remoteInjector.drain()
+        bridge.stop()
         if let observer = remoteFocusObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             remoteFocusObserver = nil

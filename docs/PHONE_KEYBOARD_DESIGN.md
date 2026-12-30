@@ -179,3 +179,11 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 6. **键盘让位**：✅ 手机输入时虚拟键盘不弹出（复用既有外部键盘静默策略，见 §4/§7）——原键盘零改动。
 7. **双手机抢占**：✅ **后连的正确 PIN 自动接管**（旧端被顶替，页面一键取回）—— 2026-12-30 用户拍板。
 8. **多平板同网段**：✅ 每平板独立属主 + mDNS 实例名带 4-hex 标识 + 设置页 IP 精确指向提示。
+
+## 13. 冷视角审计整改记录（2026-12-30，audit `FIX_BEFORE_PR`）
+
+独立冷视角审查（upstream `431e1bd` × branch `50434ed`）→ 6×P1 + 2 清理，按审计顺序整改；每里程碑：同源 Gate C Red→Green + 构建 + 实机 smoke + fork 提交（非官方仓）。
+
+- **M8 `ba5e678`** — 同步 upstream `origin/main` 进 `phone-keyboard`（merge 而非 rebase；PR 时再线性化）。唯一冲突 `OPDSettingsViews.swift` Face & Touch Unlock 段：保留上游「前往设置…」按钮（解锁控制已迁至 `OPDUnlockMainSettingsView`），把手机键盘静默条件移植进新 `onRequestKeyboard` 落点（`hasExternalHardwareKeyboard` → `hasKeyboardPeer`，手机会话也压住本机键盘）。
+- **M9 `4eeb90b`** — HTTP framing 加固（审计 item 2）：单一 `parseRequest` seam；头/体上限（16 KiB / 256 KiB）先于任何算术；完整性按剩余字节比较（不再 `offset + declaredLength` —— 整改前 `Int64.max` Content-Length 在 PIN 校验前 SIGTRAP 整进程）；负值/非数字/重复/超限/截断全 fail-closed；分类计数 sanitized。Gate C `testFraming`（13/13）；实机：巨量 + 截断 POST 均 400，app pid 不变。
+- **M10（本提交）** — 生命周期/停机（审计 item 3）：config 归一为单一串行属主（MainActor 写经 server queue  hop，queue 侧读 locked mirror）；listener 回调 / watchdog 捕获 **generation** —— `stop()` 递增世代，被取代世代的迟到 `.failed/.cancelled` 再也打不掉重启后的 listener；同步 `stop()` 幂等拆除 listener + mDNS + 在途连接（上限 4 条、每连接 30 s 读期限）+ 属主释放（`.clear`）；store 停机顺序反转 —— server stop → injector drain → bridge stop，释放的按键先落再拆 HID；注入队列上限 64 plans（超限丢弃 + 计数）；设置页显示真实监听状态（`status.running` / `status.failure`）。Gate C `testLifecycleStop` + `testLifecycleGeneration`（15/15：世代陈旧拆除被丢弃、当前世代拆除生效、stop 幂等、恰一次 `.clear`）。**实机崩溃修复**：首次部署后 app 崩溃循环（`EXC_BREAKPOINT/SIGTRAP`，`__DISPATCH_WAIT_FOR_QUEUE__ ← OPDRemoteServer.handleEvent`）—— 每条入站连接都以 `conn.start(queue: queue)` 跑在 server 串行队列上，而 `handleEvent` 的 manual-accept 闸门仍读公开 `manualAccept` getter（`queue.sync`）→ **同队列 sync 陷阱**；M10 把其余 queue 侧读取换成 locked mirror 时漏掉了这一处（`:575`）。修复 = 改用 `manualAcceptLocked`；宿主机同源探针复现（修复前 rc=133 / 修复后 rc=0，store 式 `Task { @MainActor }` 接线全链路 hello→claim→active→status→200 通过），实机重新部署后崩溃消失。

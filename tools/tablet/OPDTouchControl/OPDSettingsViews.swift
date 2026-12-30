@@ -261,6 +261,13 @@ struct OPDKeyboardSettingsView: View {
                             }
                         }
                     }
+                    // M10 (audit item 3): real listener state — the toggle above
+                    // is intent; this line is what the listener actually is.
+                    if !store.remoteListenerRunning {
+                        Text(store.remoteListenerFailure.map { "listener: \($0)" } ?? OPDL10n.s(en: "Listener not running", zh: "监听未运行"))
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
             }
 

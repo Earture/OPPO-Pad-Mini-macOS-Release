@@ -19,22 +19,34 @@ public struct OPDRemoteStatus {
     public var pageVersion: Int?
     public var manualAccept: Bool = false
     public var accepted: Bool = false
+    /// M10 (audit item 3): the listener is actually up (not merely toggled on).
+    public var running: Bool = false
+    /// M10: last start/listen failure reason, nil when healthy.
+    public var failure: String?
 }
 
 public final class OPDRemoteServer {
-    // MARK: Config (mutated from MainActor; read on the server queue)
+    // MARK: Config (single serial owner — M10, audit item 3: MainActor writes hop
+    // through the server queue; queue-side readers touch the locked mirrors
+    // directly, so no config value is ever torn between writer and reader)
 
-    public var enabled: Bool = false
-    public var pin: String = "1234"
-    public var port: UInt16 = 8765
-    public var manualAccept: Bool = false
+    private var enabledLocked = false
+    private var pinLocked = "1234"
+    private var portLocked: UInt16 = 8765
+    private var manualAcceptLocked = false
+    private var focusTokenLocked = ""
+
+    public var enabled: Bool { get { queue.sync { self.enabledLocked } } set { queue.async { self.enabledLocked = newValue } } }
+    public var pin: String { get { queue.sync { self.pinLocked } } set { queue.async { self.pinLocked = newValue } } }
+    public var port: UInt16 { get { queue.sync { self.portLocked } } set { queue.async { self.portLocked = newValue } } }
+    public var manualAccept: Bool { get { queue.sync { self.manualAcceptLocked } } set { queue.async { self.manualAcceptLocked = newValue } } }
 
     /// Tablet focus token (M7, §7): "<frontmost-pid>:<seq>", bumped by the app
     /// on every observed focus change (NSWorkspace activation + OPDFocusMonitor
     /// side-channel). `/status` carries it as `focus`; the phone page clears its
-    /// buffer when it changes (tablet switched input field). Mutated from
-    /// MainActor, read on the server queue — same contract as `pin`.
-    public var focusToken: String = ""
+    /// buffer when it changes (tablet switched input field). Same serialized
+    /// write path as the rest of the config (M10).
+    public var focusToken: String { get { queue.sync { self.focusTokenLocked } } set { queue.async { self.focusTokenLocked = newValue } } }
 
     /// Per-tablet identity (persisted random 4-hex, stable across launches):
     /// disambiguates several tablets on one LAN segment — mDNS instance name
@@ -73,6 +85,19 @@ public final class OPDRemoteServer {
     private var lastActivity: Date = .distantPast
     private var running = false
 
+    // M10 (audit item 3): lifecycle generation + connection bookkeeping (server
+    // queue). Every listener callback / watchdog closure captures the generation
+    // it was armed under; stop() bumps it, so a superseded generation's late
+    // callback can never clobber the restarted listener (pre-M10: an old
+    // .cancelled/.failed handler nil'd the NEW listener and cleared `running`).
+    private var generation = 0
+    private var liveConnections: [NWConnection] = []
+    private var pendingReads: [ObjectIdentifier: Date] = [:]
+    private var lastFailure: String?
+
+    public static let maxConnections = 4
+    public static let connReadTimeout: TimeInterval = 30
+
     // M9 (audit item 2): framing caps + sanitized failure counters (server queue).
     public static let headCap = 16 * 1024
     public static let bodyCap = 256 * 1024
@@ -83,8 +108,10 @@ public final class OPDRemoteServer {
             OPDRemoteStatus(connected: ownerID != nil,
                             ownerName: ownerName,
                             pageVersion: pageVersion,
-                            manualAccept: manualAccept,
-                            accepted: ownerAccepted)
+                            manualAccept: manualAcceptLocked,
+                            accepted: ownerAccepted,
+                            running: running,
+                            failure: lastFailure)
         }
     }
 
@@ -108,54 +135,122 @@ public final class OPDRemoteServer {
         queue.async { self.startLocked() }
     }
 
+    /// Synchronous stop (M10, audit item 3): the store's shutdown path needs the
+    /// server fully torn down — generation invalidated, connections cancelled,
+    /// owner released with its `.clear` injection — BEFORE the HID bridge goes
+    /// down, so released keys still land. Idempotent.
     public func stop() {
-        queue.async {
-            self.running = false
-            self.listener?.cancel()
-            self.listener = nil
-            self.mdns?.stop()
-            self.mdns = nil
-            self.releaseOwnerLocked()
-            self.onStatusChanged?()
-        }
+        queue.sync { self.stopLocked() }
     }
 
-    private func startLocked() {
+    internal func stopLocked() {
+        running = false
+        generation += 1 // invalidate every in-flight callback armed under an older generation
+        listener?.cancel()
+        listener = nil
+        mdns?.stop()
+        mdns = nil
+        for conn in liveConnections { conn.cancel() }
+        liveConnections.removeAll()
+        pendingReads.removeAll()
+        releaseOwnerLocked()
+        onStatusChanged?()
+    }
+
+    internal func startLocked() {
         guard !running else { return }
         running = true
-        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+        generation += 1
+        let gen = generation
+        guard let endpointPort = NWEndpoint.Port(rawValue: portLocked) else {
             running = false
+            lastFailure = "port_unavailable"
+            onStatusChanged?()
             return
         }
         do {
             listener = try NWListener(using: NWParameters.tcp, on: endpointPort)
         } catch {
             running = false
+            lastFailure = "listener_init_failed"
+            onStatusChanged?()
             return
         }
+        lastFailure = nil
         listener?.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
-            switch state {
-            case .ready:
-                self.publishMDNSLocked()
-            case .failed, .cancelled:
-                self.running = false
-                self.listener?.cancel()
-                self.listener = nil
-                self.mdns?.stop()
-                self.mdns = nil
-                self.releaseOwnerLocked()
-                self.onStatusChanged?()
-            default:
-                break
-            }
+            self.applyListenerState(gen, state)
         }
         listener?.newConnectionHandler = { [weak self] conn in
-            self?.queue.async { self?.handle(conn) }
+            self?.queue.async { self?.acceptConnection(gen, conn) }
         }
         listener?.start(queue: queue)
-        scheduleIdleWatchdog()
+        scheduleIdleWatchdog(gen)
     }
+
+    /// Listener state transition, generation-guarded (M10): a callback armed
+    /// under a superseded generation is dropped, never applied to the new
+    /// listener. Internal seam — the host test drives stale/current generations
+    /// directly (Red→Green).
+    internal func applyListenerState(_ gen: Int, _ state: NWListener.State) {
+        guard self.generation == gen else { return }
+        switch state {
+        case .ready:
+            self.publishMDNSLocked()
+            self.onStatusChanged?()
+        case .failed, .cancelled:
+            self.running = false
+            if case .failed = state { self.lastFailure = "listener_failed" } else { self.lastFailure = nil }
+            self.listener?.cancel()
+            self.listener = nil
+            self.mdns?.stop()
+            self.mdns = nil
+            self.releaseOwnerLocked()
+            self.onStatusChanged?()
+        default:
+            break
+        }
+    }
+
+    /// New connection under generation `gen` (M10): stale generations are
+    /// rejected, live connections are capped, and every accepted connection
+    /// gets a read deadline so a silent phone cannot pin a slot forever.
+    internal func acceptConnection(_ gen: Int, _ conn: NWConnection) {
+        guard self.generation == gen else { conn.cancel(); return }
+        guard self.liveConnections.count < Self.maxConnections else {
+            self.noteCounter("conn_limit")
+            conn.cancel()
+            return
+        }
+        liveConnections.append(conn)
+        pendingReads[ObjectIdentifier(conn)] = Date()
+        handle(conn)
+        scheduleConnDeadline(gen, conn)
+    }
+
+    private func scheduleConnDeadline(_ gen: Int, _ conn: NWConnection) {
+        queue.asyncAfter(deadline: .now() + Self.connReadTimeout) { [weak self] in
+            guard let self, self.generation == gen else { return }
+            guard let start = self.pendingReads[ObjectIdentifier(conn)] else { return }
+            guard Date().timeIntervalSince(start) >= Self.connReadTimeout else { return }
+            self.pendingReads.removeValue(forKey: ObjectIdentifier(conn))
+            self.noteCounter("conn_stalled")
+            conn.cancel()
+        }
+    }
+
+    // MARK: Test seams (internal — the host test compiles this same source)
+
+    /// Seed an owner session without HTTP (M10 lifecycle stop test).
+    internal func seedOwnerLocked(owner: String, name: String) {
+        ownerID = owner
+        ownerName = name
+        ownerAccepted = !manualAcceptLocked
+        lastActivity = Date()
+    }
+
+    internal var currentGeneration: Int { queue.sync { generation } }
+    internal var isRunning: Bool { queue.sync { running } }
 
     private func publishMDNSLocked() {
         guard mdns == nil else { return }
@@ -164,7 +259,7 @@ public final class OPDRemoteServer {
         let svc = NetService(domain: "local.",
                              type: "_opdremote._tcp",
                              name: "OPPO-Pad-Mini Keyboard (\(tabletID))",
-                             port: Int32(port))
+                             port: Int32(portLocked))
         mdns = svc
         svc.publish()
     }
@@ -192,15 +287,17 @@ public final class OPDRemoteServer {
         onEvents?([.clear])
         ownerID = owner.isEmpty ? "anon" : owner
         ownerName = name.isEmpty ? "Phone" : name
-        ownerAccepted = !manualAccept
+        ownerAccepted = !manualAcceptLocked
         onActiveChanged?(true)
     }
 
-    private func scheduleIdleWatchdog() {
+    /// Generation-guarded (M10): a watchdog armed under a superseded generation
+    /// dies on its next tick instead of re-arming against a restarted server.
+    private func scheduleIdleWatchdog(_ gen: Int) {
         queue.asyncAfter(deadline: .now() + 10) { [weak self] in
-            guard let self, self.running else { return }
+            guard let self, self.generation == gen else { return }
             self.expireOwnerIfNeeded()
-            self.scheduleIdleWatchdog()
+            self.scheduleIdleWatchdog(gen)
         }
     }
 
@@ -271,23 +368,40 @@ public final class OPDRemoteServer {
     }
 
     private func noteFailure(_ err: FramingError) {
-        failureCounters[err.rawValue, default: 0] += 1
-        opdKbdPerfLog("[remote] framing failure \(err.rawValue) total=\(failureCounters[err.rawValue] ?? 0)")
+        noteCounter("framing_\(err.rawValue)")
+    }
+
+    private func noteCounter(_ key: String) {
+        failureCounters[key, default: 0] += 1
+        opdKbdPerfLog("[remote] counter \(key) total=\(failureCounters[key] ?? 0)")
     }
 
     // MARK: HTTP
 
     private func handle(_ conn: NWConnection) {
         opdKbdPerfLog("[remote] conn accepted")
-        conn.stateUpdateHandler = { state in
-            opdKbdPerfLog("[remote] conn state=\(state)")
+        conn.stateUpdateHandler = { [weak self] state in
             if case .failed = state { conn.cancel() }
+            switch state {
+            case .failed, .cancelled:
+                // M10: the connection is gone (answered, timed out or reset) —
+                // free its slot and read-deadline entry (state handler runs on
+                // the connection's queue).
+                self?.dropConnection(conn)
+            default:
+                break
+            }
         }
         // Inbound connections are delivered in .setup; start() drives the state
         // machine (.setup → .preparing → .ready). Without it the connection never
         // becomes usable and armed receives never fire (verified on-device + probe).
         conn.start(queue: queue)
         receive(conn, acc: Data())
+    }
+
+    private func dropConnection(_ conn: NWConnection) {
+        liveConnections.removeAll { $0 === conn }
+        pendingReads.removeValue(forKey: ObjectIdentifier(conn))
     }
 
     /// Accumulate bytes until a complete HTTP request is present. The phone's
@@ -321,6 +435,7 @@ public final class OPDRemoteServer {
     /// exactly the declared Content-Length bytes — a short body never reaches here
     /// (framing returns `.incomplete` / `.truncated` first).
     private func route(_ conn: NWConnection, _ req: ParsedRequest) {
+        pendingReads.removeValue(forKey: ObjectIdentifier(conn)) // M10: routed — no read deadline applies
         opdKbdPerfLog("[remote] route \(req.method) \(req.path) body=\(req.body.count)")
 
         if req.method == "GET" && (req.path == "/" || req.path.hasPrefix("/index.html")) {
@@ -364,9 +479,9 @@ public final class OPDRemoteServer {
 
     private func statusJSON(requestedOwner: String? = nil) -> Data {
         Self.statusJSON(ownerID: ownerID, ownerName: ownerName, pageVersion: pageVersion,
-                        manualAccept: manualAccept, accepted: ownerAccepted,
+                        manualAccept: manualAcceptLocked, accepted: ownerAccepted,
                         localMode: ownerLocalMode, tabletID: tabletID,
-                        focusToken: focusToken, requestedOwner: requestedOwner)
+                        focusToken: focusTokenLocked, requestedOwner: requestedOwner)
     }
 
     /// Pure `/status` JSON seam (host test compiles the same source, Red→Green):
@@ -401,7 +516,7 @@ public final class OPDRemoteServer {
             respond(conn, 400, "application/json", errorJSON("bad_request"))
             return
         }
-        guard pin == self.pin else {
+        guard pin == pinLocked else {
             respond(conn, 401, "application/json", errorJSON("bad_pin"))
             return
         }
@@ -429,7 +544,7 @@ public final class OPDRemoteServer {
                 } else if ownerID == nil {
                     ownerID = owner.isEmpty ? "anon" : owner
                     ownerName = name.isEmpty ? "Phone" : name
-                    ownerAccepted = !manualAccept
+                    ownerAccepted = !manualAcceptLocked
                     onActiveChanged?(true)
                 } else if owner != ownerID {
                     // Two phones: the later session re-arms → take over (§6).
@@ -449,7 +564,7 @@ public final class OPDRemoteServer {
             if ownerID == nil {
                 ownerID = owner.isEmpty ? "anon" : owner
                 ownerName = name.isEmpty ? "Phone" : name
-                ownerAccepted = !manualAccept
+                ownerAccepted = !manualAcceptLocked
                 ownerLocalMode = false
                 onActiveChanged?(true)
             } else if owner != ownerID {
@@ -457,7 +572,12 @@ public final class OPDRemoteServer {
             }
             if accept { ownerAccepted = true }
             lastActivity = Date()
-            if manualAccept && !ownerAccepted && !events.allSatisfy({ isHandshake($0) }) {
+            // M10 crash fix: handleEvent runs ON the server queue (every accepted
+            // connection is started with `conn.start(queue: queue)`), so this read
+            // must use the locked mirror — the public `manualAccept` getter is a
+            // `queue.sync`, and sync-from-own-queue traps SIGTRAP (crash loop on
+            // device: __DISPATCH_WAIT_FOR_QUEUE__ ← handleEvent).
+            if manualAcceptLocked && !ownerAccepted && !events.allSatisfy({ isHandshake($0) }) {
                 respond(conn, 403, "application/json", errorJSON("accept_required"))
                 return
             }

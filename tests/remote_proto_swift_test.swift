@@ -286,6 +286,53 @@ private func testFraming() {
     } else { check(false, "malformed request line rejects") }
 }
 
+// MARK: - Lifecycle (M10, audit item 3 — same-source compile, internal seams)
+
+private func testLifecycleStop() {
+    let s = OPDRemoteServer()
+    var clears = 0
+    var activeOn = false
+    s.onEvents = { events in for e in events { if case .clear = e { clears += 1 } } }
+    s.onActiveChanged = { activeOn = $0 }
+
+    s.seedOwnerLocked(owner: "abc", name: "Phone")
+    check(s.status.connected, "owner connected after seed")
+    s.stop()
+    check(clears == 1, "stop releases the owner with exactly one .clear")
+    check(!s.status.connected, "owner released after stop")
+    check(!activeOn, "active flag released after stop")
+    s.stop()
+    check(clears == 1, "second stop is idempotent — no duplicate .clear")
+    check(!s.isRunning, "server not running after stop")
+}
+
+private func testLifecycleGeneration() {
+    let s = OPDRemoteServer()
+    s.port = 38765
+    s.start()
+    // isRunning/currentGeneration hop through the server queue (queue.sync), so
+    // they observe the queued startLocked after the port write — FIFO, no polling.
+    check(s.isRunning, "listener running after start")
+    let g1 = s.currentGeneration
+    s.stop()
+    check(!s.isRunning, "listener stopped")
+    check(s.currentGeneration > g1, "stop bumps the generation")
+    s.port = 38766 // fresh port: the cancelled listener's bind may still be draining
+    s.start()
+    check(s.isRunning, "hot restart after stop")
+    let g2 = s.currentGeneration
+    check(g2 > g1, "restart arms a newer generation")
+
+    // RED→GREEN: a stale-generation teardown callback (pre-M10 this nil'd the
+    // NEW listener and cleared `running`, killing the restarted server) must be
+    // dropped…
+    s.applyListenerState(g1, .cancelled)
+    check(s.isRunning, "stale-generation teardown does not clobber the restarted listener")
+    // …while the current generation's teardown tears it down.
+    s.applyListenerState(g2, .cancelled)
+    check(!s.isRunning, "current-generation teardown stops the listener")
+}
+
 @main
 struct RemoteProtoSwiftTestMain {
     static func main() {
@@ -302,11 +349,13 @@ struct RemoteProtoSwiftTestMain {
         testPhoneURLReachability()
         testInjectionPlans()
         testFraming()
+        testLifecycleStop()
+        testLifecycleGeneration()
 
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (13/13 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + phone URL reachability + injection plans + HTTP framing GREEN)")
+        print("PASS: remote_proto_swift_test (15/15 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + phone URL reachability + injection plans + HTTP framing + lifecycle stop + lifecycle generation GREEN)")
     }
 }
