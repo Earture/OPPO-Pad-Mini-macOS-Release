@@ -53,7 +53,10 @@ public:
         mach_vm_address_t addr = 0;
         mach_vm_size_t    size = 0;
         kr = IOConnectMapMemory64(conn_, 0, mach_task_self(), &addr, &size, kIOMapAnywhere);
-        if (kr != KERN_SUCCESS || addr == 0 || size < kCamShmTotalBytes) {
+        if (kr != KERN_SUCCESS || addr == 0 || size < kCamShmMinTotalBytes) {
+            if (kr == KERN_SUCCESS && addr != 0) {
+                (void)IOConnectUnmapMemory64(conn_, 0, mach_task_self(), addr);
+            }
             IOServiceClose(conn_);
             conn_ = IO_OBJECT_NULL;
             return false;
@@ -77,6 +80,7 @@ public:
     }
 
     bool isOpen() const { return conn_ != IO_OBJECT_NULL && shmBase_ != nullptr; }
+    bool supportsFullRes() const { return isOpen() && shmSize_ >= kCamShmTotalBytes; }
 
     bool getCaps(uint64_t out[4]) {
         if (!open()) return false;
@@ -84,9 +88,9 @@ public:
         return IOConnectCallScalarMethod(conn_, kCamUcGetCaps, nullptr, 0, out, &outCnt) == KERN_SUCCESS;
     }
 
-    bool startStream(CamId cam, CamStreamInfo *info) {
+    bool startStream(CamId cam, CamStreamInfo *info, uint32_t mode = kCamModeBinned) {
         if (!open()) return false;
-        const uint64_t in[2] = { static_cast<uint64_t>(cam), 0ULL };
+        const uint64_t in[2] = { static_cast<uint64_t>(cam), static_cast<uint64_t>(mode) };
         uint64_t out[4] = {};
         uint32_t outCnt = 4;
         const kern_return_t kr = IOConnectCallScalarMethod(conn_, kCamUcStart, in, 2, out, &outCnt);
@@ -134,9 +138,21 @@ public:
         return shmBase_ ? reinterpret_cast<const Opd2515CamShmHeader *>(shmBase_) : nullptr;
     }
 
-    const uint8_t *slotData(uint32_t slotIdx) const {
+    const uint8_t *slotData(uint32_t slotIdx, uint32_t expectedSlotBytes = 0u) const {
         if (!shmBase_ || slotIdx >= kCamRingSlots) return nullptr;
-        return shmBase_ + kCamShmHeaderBytes + static_cast<size_t>(slotIdx) * kCamSlotBytes;
+        const Opd2515CamShmHeader *h = header();
+        uint32_t hdrSlotBytes = 0u;
+        if (h && __atomic_load_n(&h->magic, __ATOMIC_ACQUIRE) == kCamShmMagic) {
+            hdrSlotBytes = __atomic_load_n(&h->slotBytes, __ATOMIC_ACQUIRE);
+        }
+        const uint32_t resolved = resolveClientSlotBytes(hdrSlotBytes, shmSize_);
+        if (expectedSlotBytes != 0u && resolved != expectedSlotBytes) {
+            return nullptr;
+        }
+        const size_t slotBytes = static_cast<size_t>(resolved);
+        const size_t off = kCamShmHeaderBytes + static_cast<size_t>(slotIdx) * slotBytes;
+        if (off + slotBytes > shmSize_) return nullptr;
+        return shmBase_ + off;
     }
 
 private:

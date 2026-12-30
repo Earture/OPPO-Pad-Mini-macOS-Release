@@ -48,6 +48,8 @@ SENSORS_REG_PINS = ROOT / "board/opd2515/configs/sensors-registry.pins"
 HOST_TEST_CPP = ROOT / "tests/wifi_host_test.cpp"
 WIFI_TXPOWER_HOST_TEST_CPP = ROOT / "tests/wifi_txpower_host_test.cpp"
 WIFI_KEYS_HOST_TEST_CPP = ROOT / "tests/wifi_keys_host_test.cpp"
+WIFI_AP_HOST_TEST_CPP = ROOT / "tests/wifi_ap_host_test.cpp"
+HOTSPOT_HOST_TEST_CPP = ROOT / "tests/hotspot_host_test.cpp"
 BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
@@ -57,7 +59,9 @@ TOUCH_HOST_TEST_CPP = ROOT / "tests/touch_host_test.cpp"
 TOUCH_EVAL_BENCH_CPP = ROOT / "tests/touch_eval_bench.cpp"
 KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
 UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
+FACE_HOST_TEST_CPP = ROOT / "tests/face_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
+OWN_PANEL_HOST_TEST_CPP = ROOT / "tests/own_panel_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
 EFISP_SWITCH_HOST_TEST_CPP = ROOT / "tests/efisp_switch_host_test.cpp"
@@ -73,6 +77,7 @@ FASTCHG_WORKER_HOST_TEST_CPP = ROOT / "tests/fastchg_worker_host_test.cpp"
 UFCS_HOST_TEST_CPP = ROOT / "tests/ufcs_host_test.cpp"
 BATTERY_WATCH_HOST_TEST_CPP = ROOT / "tests/battery_watch_host_test.cpp"
 RAILS_HOST_TEST_CPP = ROOT / "tests/rails_host_test.cpp"
+VIDEO_SCALE_HOST_TEST_CPP = ROOT / "tests/video_scale_host_test.cpp"
 CHARGE_GUARD_HOST_TEST_CPP = ROOT / "tests/charge_guard_host_test.cpp"
 PLUG_TEMP_HOST_TEST_CPP = ROOT / "tests/plug_temp_host_test.cpp"
 PENCHG_HOST_TEST_CPP = ROOT / "tests/penchg_host_test.cpp"
@@ -103,6 +108,7 @@ AGX_SURFACE_HOST_TEST_CPP = ROOT / "tests/agx_surface_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 TFA9866_CNT_HOST_TEST_CPP = ROOT / "tests/tfa9866_cnt_host_test.cpp"
 AUDIOX_HOST_TEST_C = ROOT / "tests/audiox_host_test.c"
+AUDIOX_TUNING_HOST_TEST_C = ROOT / "tests/audiox_tuning_host_test.c"
 COREFP_DIR = ROOT / "board/opd2515/tools/corefp-helper"
 COREFP_SHIM_HOST_TEST_C = ROOT / "tests/corefp_shim_host_test.c"
 AUDIOX_DIR = ROOT / "tools/tablet/OPDAudioX"
@@ -119,12 +125,14 @@ IRIS_CORE_HOST_TEST_C = ROOT / "tests/iris_core_host_test.c"
 IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
 VT_PARAVIRT_HOST_TEST_CPP = ROOT / "tests/vt_paravirt_host_test.cpp"
 # Each comes with the change it tests; those that are there run.
-VT_HOST_TESTS_CPP = [ROOT / "tests" / name for name in ("vt_host_close_host_test.cpp", "vt_host_jump_host_test.cpp")]
+VT_HOST_TESTS_CPP = [ROOT / "tests" / name for name in ("vt_encode_settings_host_test.cpp", "vt_host_close_host_test.cpp", "vt_host_jump_host_test.cpp", "vt_host_export_host_test.cpp")]
 BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
 SLEEP_PLAN_HOST_TEST_CPP = ROOT / "tests/sleep_plan_host_test.cpp"
 SLEEP_GUARD_HOST_TEST_CPP = ROOT / "tests/sleep_guard_host_test.cpp"
 DISP_GATE_HOST_TEST_CPP = ROOT / "tests/disp_gate_host_test.cpp"
+AOD_HOST_TEST_CPP = ROOT / "tests/aod_host_test.cpp"
+AOD_FACE_HOST_TEST_CPP = ROOT / "tests/aod_face_host_test.cpp"
 SOUND_REST_HOST_TEST_CPP = ROOT / "tests/sound_rest_host_test.cpp"
 UFS_PARK_HOST_TEST_CPP = ROOT / "tests/ufs_park_host_test.cpp"
 SLEEP_VOTES_HOST_TEST_CPP = ROOT / "tests/sleep_votes_host_test.cpp"
@@ -246,7 +254,7 @@ def gate_a_binary_audit():
     )
 
     for req_obj in (
-        "Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o",
+        "Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o", "Opd2515WifiApNet.late.o",
         "Opd2515Bluetooth.o", "Opd2515ThermalPower.o", "NativeKeyStoreEvents.late.o", "KeyStoreProbe.o",
     ):
         if req_obj not in max_by_name:
@@ -879,6 +887,8 @@ def gate_c_host_unit_test(
         ("wifi_host_test", HOST_TEST_CPP),
         ("wifi_txpower_host_test", WIFI_TXPOWER_HOST_TEST_CPP),
         ("wifi_keys_host_test", WIFI_KEYS_HOST_TEST_CPP),
+        ("wifi_ap_host_test", WIFI_AP_HOST_TEST_CPP),
+        ("hotspot_host_test", HOTSPOT_HOST_TEST_CPP),
         ("bt_host_test", BT_HOST_TEST_CPP),
         ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),
         ("power_host_test", POWER_HOST_TEST_CPP),
@@ -888,11 +898,14 @@ def gate_c_host_unit_test(
         ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
         ("kbd_host_test", KBD_HOST_TEST_CPP),
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
+        ("face_host_test", FACE_HOST_TEST_CPP),
         ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
         ("battery_host_test", BATTERY_HOST_TEST_CPP),
         ("sleep_plan_host_test", SLEEP_PLAN_HOST_TEST_CPP),
         ("sleep_guard_host_test", SLEEP_GUARD_HOST_TEST_CPP),
         ("disp_gate_host_test", DISP_GATE_HOST_TEST_CPP),
+        ("aod_host_test", AOD_HOST_TEST_CPP),
+        ("aod_face_host_test", AOD_FACE_HOST_TEST_CPP),
         ("sound_rest_host_test", SOUND_REST_HOST_TEST_CPP),
         ("ufs_park_host_test", UFS_PARK_HOST_TEST_CPP),
         ("sleep_votes_host_test", SLEEP_VOTES_HOST_TEST_CPP),
@@ -915,6 +928,7 @@ def gate_c_host_unit_test(
         ("ufcs_host_test", UFCS_HOST_TEST_CPP),
         ("battery_watch_host_test", BATTERY_WATCH_HOST_TEST_CPP),
         ("rails_host_test", RAILS_HOST_TEST_CPP),
+        ("video_scale_host_test", VIDEO_SCALE_HOST_TEST_CPP),
         ("charge_guard_host_test", CHARGE_GUARD_HOST_TEST_CPP),
         ("plug_temp_host_test", PLUG_TEMP_HOST_TEST_CPP),
         ("penchg_host_test", PENCHG_HOST_TEST_CPP),
@@ -1180,6 +1194,30 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_audiox_tuning():
+        label = "audiox_tuning_host_test"
+        cc = _host_cc(cxx=False)
+        flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        deps = _collect_local_includes([AUDIOX_TUNING_HOST_TEST_C], [AUDIOX_DIR])
+        key = _compute_cache_key(label, deps, [cc, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            c = subprocess.run([cc, *flags, "-I", str(AUDIOX_DIR), str(AUDIOX_TUNING_HOST_TEST_C), "-lm", "-o", str(exe)],
+                               capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_audiox():
         label = "audiox_host_test"
         if sys.platform != "darwin":
@@ -1408,6 +1446,7 @@ def gate_c_host_unit_test(
             jobs.append(lambda l=label, p=src_path: _run_cpp(l, p))
             if src_path in (KEYSTORE_STATE_HOST_TEST_CPP, KEYSTORE_CONFIG_HOST_TEST_CPP):
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
+        jobs.append(lambda: _run_cpp("own_panel_host_test", OWN_PANEL_HOST_TEST_CPP, ("-I", str(ROOT / "tests/host_shims"))))
         if IRIS_SESSION_HOST_TEST_C.is_file():
             jobs.append(lambda: _run_iris("iris_session_host_test", IRIS_SESSION_HOST_TEST_C))
         if IRIS_CORE_REST_HOST_TEST_C.is_file():
@@ -1428,6 +1467,8 @@ def gate_c_host_unit_test(
         if TFA9866_CNT_HOST_TEST_CPP.is_file():
             jobs.append(_run_tfa_cnt)
 
+    if run_portable and AUDIOX_TUNING_HOST_TEST_C.is_file():
+        jobs.append(_run_audiox_tuning)
     if run_macos and AUDIOX_HOST_TEST_C.is_file():
         jobs.append(_run_audiox)
     if run_macos and MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM.is_file():
@@ -1500,6 +1541,16 @@ def gate_c_host_unit_test(
     swift_display_scale_test = ROOT / "tests/display_scale_swift_test.swift"
     if run_macos and swift_display_scale.is_file() and swift_display_scale_test.is_file():
         jobs.append(lambda: _run_swift("display_scale_swift_test", [swift_display_scale, swift_display_scale_test]))
+
+    swift_face_enroll = ROOT / "tools/tablet/OPDTouchControl/OPDFaceEnrollCore.swift"
+    swift_face_enroll_test = ROOT / "tests/face_enroll_host_test.swift"
+    if run_macos and swift_face_enroll.is_file() and swift_face_enroll_test.is_file():
+        jobs.append(lambda: _run_swift("face_enroll_host_test", [swift_face_enroll, swift_face_enroll_test]))
+
+    swift_curtain = ROOT / "tools/tablet/OPDTouchControl/OPDCurtainCore.swift"
+    swift_curtain_test = ROOT / "tests/curtain_host_test.swift"
+    if run_macos and swift_curtain.is_file() and swift_curtain_test.is_file():
+        jobs.append(lambda: _run_swift("curtain_host_test", [swift_curtain, swift_curtain_test]))
 
     swift_sanitizer = ROOT / "tools/tablet/OPDTouchControl/OPDLogSanitizer.swift"
     swift_sanitizer_test = ROOT / "tests/log_sanitizer_swift_test.swift"
@@ -1772,6 +1823,8 @@ def gate_c_host_unit_test(
                 [
                     ROOT / "board/opd2515/patches/xnu/0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch",
                     ROOT / "board/opd2515/patches/xnu/0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch",
+                    ROOT / "board/opd2515/patches/xnu/0087-opd2515-cs-lazy-fetch-skip-pagein-throttle.patch",
+                    ROOT / "board/opd2515/patches/xnu/0088-opd2515-timebase-user-fixup-page-tail.patch",
                     ROOT / "board/opd2515/patches/xnu/series",
                 ],
             )
@@ -1801,6 +1854,7 @@ def gate_c_host_unit_test(
                 [
                     ROOT / "board/opd2515/package/Opd2515Rproc.cpp",
                     ROOT / "board/opd2515/package/Opd2515Wifi.cpp",
+                    ROOT / "board/opd2515/package/Opd2515WifiNet.cpp",
                 ],
             )
         )
@@ -1885,6 +1939,7 @@ def gate_c_host_unit_test(
             "tools/tablet/OPDTouchControl/build_and_install.sh",
             "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
         ]),
+        ("test_sensor_listener_waits", "tests/test_sensor_listener_waits.py", ["board/opd2515/package/Opd2515Sensors.cpp"]),
         ("test_codesign_identity", "tests/test_codesign_identity.py", [
             "scripts/codesign_identity.sh",
             "tools/tablet/OPDTouchControl/build_and_install.sh",
@@ -1923,6 +1978,12 @@ def gate_c_host_unit_test(
             "tools/android/opd-switch-app/src/org/opd2515/osswitch/OpdSwitchTileService.java",
             "tests/OpdSwitchCoreHostTest.java",
             "scripts/reboot_to_macos.sh",
+        ]),
+        ("test_switch_serialization", "tests/test_switch_serialization.py", [
+            "tools/android/opd-switch/opd_switch_core.sh",
+            "tools/android/opd-switch-app/src/org/opd2515/osswitch/OpdSwitchCore.java",
+            "tools/android/opd-switch-app/src/org/opd2515/osswitch/SwitchRunner.java",
+            "tests/test_android_os_switch.py",
         ]),
         ("test_check_prereqs", "tests/test_check_prereqs.py", [
             "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py", "scripts/fastboot_guard.py",
@@ -1992,6 +2053,20 @@ def gate_c_host_unit_test(
             "tests/test_i2c20_bus.py",
             ["board/opd2515/package/Opd2515FastChg.cpp", "board/opd2515/package/Opd2515Rproc.cpp", "tests/i2c20_bus_host_test.cpp"],
         ),
+        (
+            "test_display_flips",
+            "tests/test_display_flips.py",
+            ["board/opd2515/package/Opd2515DpuProbe.cpp", "board/opd2515/package/Opd2515DispGate.h"],
+        ),
+        (
+            "test_sync_ai_model_policy",
+            "tests/test_sync_ai_model_policy.py",
+            [
+                "scripts/sync_ai_model_policy.py",
+                ".github/ai_model_policy.json",
+                ".github/workflows/sync-ai-models.yml",
+            ],
+        ),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():
@@ -2026,7 +2101,10 @@ def gate_c_host_unit_test(
                 policy_test,
                 [
                     ROOT / "scripts/check_pr_policy.py",
+                    ROOT / ".github/ai_model_policy.json",
                     ROOT / ".github/workflows/pr-policy.yml",
+                    ROOT / ".github/workflows/reusable-ai-model-policy.yml",
+                    ROOT / ".github/workflows/sync-ai-models.yml",
                     ROOT / ".github/PULL_REQUEST_TEMPLATE.md",
                 ],
             )

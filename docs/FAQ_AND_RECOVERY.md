@@ -4,7 +4,7 @@
 
 ## 一、绝对不可触碰的安全红线
 
-1. **绝不盲刷底层引导分区**：严禁对 `boot_a`、`abl_*`、`xbl_*`、`efisp`（`sde88`）、`persist` 执行 `fastboot flash` / `erase` / `format`。日常测试一律使用 `fastboot boot`（纯内存临时启动）。
+1. **绝不盲刷底层引导分区**：日常体验、开发与调试期间严禁对 `boot_a`、`abl_*`、`xbl_*`、`efisp`（`sde88`）、`persist` 执行 `fastboot flash` / `erase` / `format`，一律使用 `fastboot boot`（纯内存临时启动）。仅在首次部署 GBL（阶段 3.2）异常导致无法进入 Android、需用阶段 3.1 已核验原始备份退回原厂时，才按 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md) 3.3 节**在 GBL SuperFb Fastboot 下按序回滚（先保 `efisp`、先恢复 `abl_<SLOT>`）。
 2. **双系统 `unixnu_esp` 严禁设为 `EF00`**：在 LUN0（`sda`）上新建的 `p17 unixnu_esp` 必须为 **`0700` Microsoft Basic Data**，绝不可使用 `EF00`，否则会劫持 LUN4 原厂 `efisp`。
 3. **保留原厂救砖通道**：永远保持 `/mnt/vendor/persist/efisp/ABL_normal.efi` 与按键进 GBL Fastboot 完整可用。
 
@@ -17,7 +17,7 @@
 | 模块 | 当前状态 | 说明与规划 |
 |---|---|---|
 | **USB-C Host (xHCI)、DisplayPort 外接屏与有线音频** | ✅ 已完备 | 冷启默认保持 USB-C 串口 + `en1` 高速直连网卡并自动监听只读 UCSI 2.1 / AltMode PAN：插**有源 PD-IN / DP 扩展坞**时**免开 OTG 自动即插即用**拉起外接双屏（扩展/镜像、正反插自适应、息屏唤醒恢复，默认最高 `2560×1440@60Hz`，`v0.5.4` 起开启 `s6 tune display.wide 1` 最高 **`3840×2160@60Hz`**；暂不支持 5K / DSC / 外接 HiDPI，详见下文 Q3.5）+ 扩展坞键鼠/U 盘 + DP 音频（ADSP `DISPLAY_PORT-RX-0`）+ PD 边充边用（零 5V 升压、无 10 分钟超时）；插**无源外设 / Type-C 耳机**（原生 `AppleUSBAudio`）时在 **OPPO Pad 控制中心** 开启 **USB-C OTG** 提供 5V 反向供电；拔线自动干净回退单屏、内置扬声器与串口/`en1` |
-| **真深度休眠（`CL5/SS3` `< 800 mW`）与 DDR 动态调频** | 🟡 持续调优中 | `v0.2.5` 已默认开启 OLED 面板真休眠（`0x28/0x10` + 5-lane DSI ULPS，短时最低 `539 mW`）与锁屏节流；`v0.3.0` 已落盘 CPU/DDR 解耦调频（含 UFS 4.0 DDR QoS 护栏）、Wi-Fi STA PS 与 `CL5` 深睡底座，断充持续息屏已由早期 `2028 mW` 降至 **`1291–1550 mW`**；后续将继续推进完整 `s2idle/SS3` 压至 `< 800 mW` |
+| **真深度休眠（`CL5/SS3` `< 800 mW`）与 DDR 动态调频** | 🟡 持续调优中 | `v0.2.5` 已默认开启 OLED 面板真休眠（`0x28/0x10` + 5-lane DSI ULPS，短时最低 `539 mW`）与锁屏节流；`v0.3.0` 已落盘 CPU/DDR 解耦调频（含 UFS 4.0 DDR QoS 护栏）、Wi-Fi STA PS 与 `CL5` 深睡底座，断充持续息屏已由早期 `2028 mW` 降至 **`1291–1550 mW`**；`v0.5.3` 起内核默认支持整机 `SS3` 深睡，`v0.5.4` 起由 `opd-sleepd` 在息屏后自动进入（用电池时；有音乐、下载或已接 USB 设备时不睡）；后续继续调优功耗与唤醒 |
 | **SuperVOOC v5 & 第三方 USB-PD/PPS 快充** | ✅ 已完备 | `v0.2.0` 已打通原厂 **SuperVOOC v5 67W 快充**（`WAS4783` + 双并联 `SC8547D`，默认 `opd-fastchg=61`），`v0.2.5`（PR #14）已补齐**第三方标准 USB-PD PPS 双电荷泵直充 + Fixed 9V/12V 降压回退**，均带 USB Host/OTG fail-closed 互锁与 **80% 充电上限滞回护电池** |
 | **主动手写笔与磁吸无线笔充** | ✅ 已完备 | `v0.2.1` 已打通 **OPPO Pencil 3** 原生 Stylus HID（Goodix GT9966 压感/倾斜/手掌防误触 + 150 ms 笔优先 + 16× 亚像素 + 双模式单击镜像）与 **`MT5806@0x2b` 磁吸无线笔充**（100% 停充 / 80% 回充），配套 `OPDPenBridge-kit.tar.zst`（液态玻璃灵动岛 HUD + BLE 电量/双击侧键） |
 | **前后摄像头（13MP + 8MP）与后置手电筒** | ✅ 已完备 | `v0.4.0` 已打通后置 4 档手电筒（`PM8550` SPMI + 五重安全护栏）与前置 8MP（`SC820CS`）/后置 13MP（`SC1320CS`）原生 `CMIOExtension` 30 fps 视频流（QuickTime / Chrome WebRTC 实测通过，配套 `OPDCamera-kit.tar.zst`） |
@@ -46,7 +46,7 @@
 
 ### Q1：执行 `fastboot boot` 时一直卡在 `< waiting for any device >`、报误进 ABL Fastboot 或发送后没有开机？
 - 本项目**仅支持 GBL SuperFb Fastboot**，**不支持** Android 原厂/旧签名 ABL Fastboot（严禁使用 `adb reboot bootloader` 或「电源键 + 音量下键」）。
-- **重要避坑（`product=canoe` 假阳性，见 #118）**：刷入 `abl-original-signed.img` 后，即使误用 `adb reboot bootloader` 进了 Android ABL Fastboot，`fastboot getvar product` **同样会返回 `canoe`**！真正的 GBL SuperFb Fastboot（`BDS.efi`）**绝不会发布 `current-slot`、`unlocked`、`is-userspace`**。请务必通过 `python3 scripts/fastboot_guard.py probe`、`bash scripts/check_prereqs.sh` 或 `bash scripts/boot_macos.sh` 自动鉴别，不要手工盲敲 `fastboot boot`。
+- **重要避坑（`product=canoe` 假阳性，见 #118）**：刷入 `abl-original-signed.img` 后，即使误用 `adb reboot bootloader` 进了 Android ABL Fastboot，`fastboot getvar product` **同样会返回 `canoe`**！真正的 GBL SuperFb Fastboot（`BDS.efi`）**绝不会发布 `current-slot`、`unlocked`、`is-userspace`**，且没有 `oem device-info` 命令（部分版本也不支持 `fetch`）——看不到这些变量是 GBL SuperFb 的正常现象，而刷 `abl_<SLOT>` 时报 `critical` 分区保护拒写通常说明误进了 Android ABL Fastboot。请务必通过 `python3 scripts/fastboot_guard.py probe`、`bash scripts/check_prereqs.sh` 或 `bash scripts/boot_macos.sh` 自动鉴别，不要手工盲敲 `fastboot boot`；若在阶段 3.2 后黑屏需要回滚原厂，详见 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md) 3.3 节**。
 - 正确进入 GBL Fastboot 步骤：① 先关机；② **先按住「音量上键（Vol+）」不放，再按「电源键」开机**，看到 **`Entering Boot Menu`** 立刻松手等待 3 秒；③ 在 **`Boot Menu`** 中用音量键选 **`Enter Fastboot`** 按电源键确认；④ 待屏幕显示 **`FASTBOOT MODE`** 后再连接电脑。
 - **若 `fastboot boot` 返回 OKAY 后设备仍停留在 Fastboot**：立即停止，**严禁重复执行 `--init-data` 或反复强启**（易触发 A/B 自动切槽）。
 

@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 using namespace opd2515_cam;
 
@@ -71,7 +72,7 @@ static void testStockAndroidExposureAndGainVectors() {
     //   gain=16384 (16x), linecount=3999, reg_fline=4004 -> reg_line=7998 (0x1f3e), gain_A=15 (0x0f), fine=128 (0x80)
     const SmartSensExpRegs r1 = encodeSmartSensExposure(kCamRear, 3999u, 4004u, 16384u);
     EXPECT_EQ(r1.coarseGainAddr, 0x3e09u);
-    EXPECT_EQ(r1.fineGainAddr, 0x3e08u);
+    EXPECT_EQ(r1.fineGainAddr, 0x3e07u);
     EXPECT_EQ(r1.vtsHi, 0x0fu);
     EXPECT_EQ(r1.vtsLo, 0xa4u); // 4004 = 0x0fa4
     EXPECT_EQ(r1.expHi, 0x01u);
@@ -126,6 +127,21 @@ static void testAeRingAndRotation() {
     // In deadband [42..70] -> no change
     EXPECT_TRUE(!stepAutoExposure(&lines, &gain, kFrontDefaultVts, 56u));
 
+    // Flicker-free damped AE with 50 Hz anti-banding (Rear 640 lines = 10 ms)
+    uint32_t sLines = 1280u, sGain = 0x0400u;
+    // Inside deadband [44..68] -> no change
+    EXPECT_TRUE(!stepAutoExposureSmooth(&sLines, &sGain, kRearDefaultVts, 56u, 640u));
+    // Slightly dark -> stays locked to 640-line multiple, smoothly increases gain without jumping band
+    EXPECT_TRUE(stepAutoExposureSmooth(&sLines, &sGain, kRearDefaultVts, 35u, 640u));
+    EXPECT_EQ(sLines % 640u, 0u);
+    EXPECT_TRUE(sGain > 0x0400u && sGain <= 0x0900u);
+    // Very dark -> damps step (<=1.35x) and climbs in clean 640-line bands
+    uint64_t prevTot = static_cast<uint64_t>(sLines) * sGain;
+    EXPECT_TRUE(stepAutoExposureSmooth(&sLines, &sGain, kRearDefaultVts, 10u, 640u));
+    uint64_t nextTot = static_cast<uint64_t>(sLines) * sGain;
+    EXPECT_TRUE(nextTot <= (prevTot * 136ULL) / 100ULL);
+    EXPECT_EQ(sLines % 640u, 0u);
+
     // Ring buffer slot picker never returns armed or published slot
     const uint32_t next = pickNextRingSlot(0u, 1u, kCamRingSlots);
     EXPECT_TRUE(next != 0u && next != 1u && next < kCamRingSlots);
@@ -162,9 +178,72 @@ static void testAeRingAndRotation() {
     EXPECT_EQ(computeUprightRotationCw(kCamRear, 180u), 270u);
     EXPECT_EQ(computeUprightRotationCw(kCamRear, 270u), 0u);
 
+    // Upright tap -> sensor coordinate mapping (front mirrored vs rear unmirrored)
+    uint32_t sx = 0u, sy = 0u;
+    mapUprightPctToSensorPct(kCamRear, 0u, 20u, 30u, false, &sx, &sy);   // rot=90 -> sx=30, sy=80
+    EXPECT_EQ(sx, 30u); EXPECT_EQ(sy, 80u);
+    mapUprightPctToSensorPct(kCamFront, 0u, 20u, 30u, true, &sx, &sy);   // mirror ex=80, rot=270 -> sx=70, sy=80
+    EXPECT_EQ(sx, 70u); EXPECT_EQ(sy, 80u);
+
+    // Weighted ROI metering: bright top-left quadrant (mean ~200) vs dark background (mean ~20)
+    std::vector<uint8_t> roiBuf(64u * 64u * 2u, 0u); // 64x64 RAW10 stride=80
+    const uint32_t rStride = 80u;
+    for (uint32_t y = 0; y < 64u; ++y) {
+        for (uint32_t g = 0; g < 16u; ++g) {
+            const bool bright = (y < 24u && g < 6u);
+            const uint8_t v = bright ? 216u : 36u; // minus blackLevel>>2 (16) -> 200 vs 20
+            uint8_t *p = roiBuf.data() + y * rStride + g * 5u;
+            p[0] = v; p[1] = v; p[2] = v; p[3] = v; p[4] = 0u;
+        }
+    }
+    const uint32_t mBright = measureRaw10GreenMean8Roi(roiBuf.data(), 64u, 64u, rStride, 64u, 15u, 15u);
+    const uint32_t mDark   = measureRaw10GreenMean8Roi(roiBuf.data(), 64u, 64u, rStride, 64u, 85u, 85u);
+    EXPECT_TRUE(mBright > mDark + 100u);
+
     // SHM layout, SMMU L3 PTE, RAW10 stats & E3 sensor tables
     EXPECT_TRUE(sizeof(Opd2515CamShmHeader) <= kCamShmHeaderBytes);
-    EXPECT_TRUE(raw10SlotBytesPageAligned(kRearBinW, kRearBinH) <= kCamSlotBytes);
+    // Regression guard for #388 binned SHM ABI break (pre-#388 OPDCamera.systemextension hardcodes 4 MiB stride):
+    // Binned mode MUST use 4 MiB slots (0/4/8/12 MiB) so legacy clients align 4/4 slots (zero black-frame strobe),
+    // while Full-Res mode uses 16 MiB slots (0/16/32/48 MiB) within the same 64 MiB SMMU window.
+    EXPECT_EQ(kCamSlotBytesBinned, 0x400000u);
+    EXPECT_EQ(kCamSlotBytesFull,   0x1000000u);
+    EXPECT_EQ(kCamShmMinTotalBytes, kCamShmHeaderBytes + 4u * 0x400000u);
+    EXPECT_EQ(activeSlotBytesForMode(false), kCamSlotBytesBinned);
+    EXPECT_EQ(activeSlotBytesForMode(true),  kCamSlotBytesFull);
+    EXPECT_TRUE(raw10SlotBytesPageAligned(kFrontBinW, kFrontBinH) + 0x10000u <= kCamSlotBytesBinned);
+    EXPECT_TRUE(raw10SlotBytesPageAligned(kRearBinW, kRearBinH)   + 0x10000u <= kCamSlotBytesBinned);
+    EXPECT_TRUE(raw10SlotBytesPageAligned(kRearFullW, kRearFullH) + 0x10000u <= kCamSlotBytesFull);
+    EXPECT_TRUE(raw10SlotBytesPageAligned(kFrontFullW, kFrontFullH) + 0x10000u <= kCamSlotBytesFull);
+    for (uint32_t s = 0u; s < kCamRingSlots; ++s) {
+        EXPECT_EQ(slotByteOffset(s, kCamSlotBytesBinned),
+                  static_cast<uint64_t>(kCamShmHeaderBytes) + static_cast<uint64_t>(s) * 0x400000ULL);
+        EXPECT_EQ(slotDmaIova(s, kCamSlotBytesBinned), kCamIovaBase + s * 0x400000u);
+        EXPECT_EQ(slotByteOffset(s, kCamSlotBytesFull),
+                  static_cast<uint64_t>(kCamShmHeaderBytes) + static_cast<uint64_t>(s) * 0x1000000ULL);
+        EXPECT_EQ(slotDmaIova(s, kCamSlotBytesFull), kCamIovaBase + s * 0x1000000u);
+    }
+    // Client slotBytes resolution & sanitization across new 64 MiB / legacy 16 MiB kernels + corrupt/edge inputs
+    EXPECT_EQ(sanitizeSlotBytes(0u),                  kCamSlotBytesBinned);
+    EXPECT_EQ(sanitizeSlotBytes(0x1000u),             kCamSlotBytesBinned);
+    EXPECT_EQ(sanitizeSlotBytes(0x800000u),           kCamSlotBytesBinned);
+    EXPECT_EQ(sanitizeSlotBytes(0xffffffffu),         kCamSlotBytesBinned);
+    EXPECT_EQ(sanitizeSlotBytes(kCamSlotBytesBinned), kCamSlotBytesBinned);
+    EXPECT_EQ(sanitizeSlotBytes(kCamSlotBytesFull),   kCamSlotBytesFull);
+    EXPECT_EQ(slotByteOffset(kCamRingSlots + 1u, 0x800000u),
+              static_cast<uint64_t>(kCamShmHeaderBytes) + 0x400000ULL); // wrap + corrupt stride sanitized
+    EXPECT_EQ(slotDmaIova(kCamRingSlots + 2u, 0u), kCamIovaBase + 2u * 0x400000u);
+    EXPECT_EQ(resolveClientSlotBytes(kCamSlotBytesBinned, kCamShmTotalBytes),    kCamSlotBytesBinned);
+    EXPECT_EQ(resolveClientSlotBytes(kCamSlotBytesFull,   kCamShmTotalBytes),    kCamSlotBytesFull);
+    EXPECT_EQ(resolveClientSlotBytes(kCamSlotBytesBinned, kCamShmMinTotalBytes), kCamSlotBytesBinned);
+    EXPECT_EQ(resolveClientSlotBytes(kCamSlotBytesFull,   kCamShmMinTotalBytes), kCamSlotBytesBinned); // out-of-bounds clamped
+    EXPECT_EQ(resolveClientSlotBytes(0u,                  kCamShmTotalBytes),    kCamSlotBytesBinned);
+    EXPECT_EQ(resolveClientSlotBytes(0x3ff000u,           kCamShmTotalBytes),    kCamSlotBytesBinned); // page-aligned but < 4 MiB
+    EXPECT_EQ(resolveClientSlotBytes(0x400001u,           kCamShmTotalBytes),    kCamSlotBytesBinned); // unaligned rejected
+    EXPECT_EQ(resolveClientSlotBytes(0x40000000u,         kCamShmTotalBytes),    kCamSlotBytesBinned); // 32-bit overflow boundary
+    EXPECT_EQ(resolveClientSlotBytes(0xfffff000u,         kCamShmTotalBytes),    kCamSlotBytesBinned); // near UINT32_MAX
+    EXPECT_EQ(resolveClientSlotBytes(kCamSlotBytesBinned, 0u),                   kCamSlotBytesBinned); // zero shmSize fallback
+    EXPECT_EQ(raw10Stride16(kRearFullW), 5200u);
+    EXPECT_EQ(raw10Stride16(kFrontFullW), 4080u);
     const uint64_t pte = buildSmmuL3Pte(0x88123456ULL);
     EXPECT_EQ(pte & 0xfffULL, 3ULL | (1ULL << 10) | (2ULL << 8) | (1ULL << 6) | (1ULL << 11));
     EXPECT_EQ((pte >> 53) & 3ULL, 3ULL);
@@ -186,11 +265,14 @@ static void testAeRingAndRotation() {
     EXPECT_TRUE(kFrontBinVts30 > kFrontBinH + 400u);
     EXPECT_TRUE(kRearBinVts30  > kRearBinH + 400u);
 
-    // Verify both base init tables end with PLL lock {0x37f9, 0x10} and binned modes end with {0x5901, 0x04}
+    // Verify both base init tables end with PLL lock {0x37f9, 0x10}, binned modes end with {0x5901, 0x04},
+    // and full-res unbinned modes end with {0x5901, 0x00}
     constexpr size_t kFrontBaseN = sizeof(kFrontBaseInit) / sizeof(kFrontBaseInit[0]);
     constexpr size_t kRearBaseN  = sizeof(kRearBaseInit) / sizeof(kRearBaseInit[0]);
     constexpr size_t kFrontModeN = sizeof(kFrontMode1632x1224) / sizeof(kFrontMode1632x1224[0]);
     constexpr size_t kRearModeN  = sizeof(kRearMode2104x1560) / sizeof(kRearMode2104x1560[0]);
+    constexpr size_t kFrontFullN = sizeof(kFrontMode3264x2448) / sizeof(kFrontMode3264x2448[0]);
+    constexpr size_t kRearFullN  = sizeof(kRearMode4160x3120) / sizeof(kRearMode4160x3120[0]);
     EXPECT_EQ(kFrontBaseInit[kFrontBaseN - 1].reg, 0x37f9u);
     EXPECT_EQ(kFrontBaseInit[kFrontBaseN - 1].val, 0x10u);
     EXPECT_EQ(kRearBaseInit[kRearBaseN - 1].reg, 0x37f9u);
@@ -199,6 +281,10 @@ static void testAeRingAndRotation() {
     EXPECT_EQ(kFrontMode1632x1224[kFrontModeN - 1].val, 0x04u);
     EXPECT_EQ(kRearMode2104x1560[kRearModeN - 1].reg, 0x5901u);
     EXPECT_EQ(kRearMode2104x1560[kRearModeN - 1].val, 0x04u);
+    EXPECT_EQ(kFrontMode3264x2448[kFrontFullN - 1].reg, 0x5901u);
+    EXPECT_EQ(kFrontMode3264x2448[kFrontFullN - 1].val, 0x00u);
+    EXPECT_EQ(kRearMode4160x3120[kRearFullN - 1].reg, 0x5901u);
+    EXPECT_EQ(kRearMode4160x3120[kRearFullN - 1].val, 0x00u);
 }
 
 int main() {

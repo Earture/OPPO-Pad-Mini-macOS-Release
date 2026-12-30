@@ -280,32 +280,45 @@ volatile uint64_t opd2515_ui_swap_abs;
 volatile uint64_t opd2515_ui_fast_swap_abs;
 extern "C" volatile uint32_t opd2515_ui_swap_mask  = 0u; // 0=decoupled (E3 verified), 1=fastSwap sets ui_until C4 mask
 extern "C" volatile uint32_t opd2515_ui_swap_boost = 0u; // 0=touch/HID only (E3 verified), 1=fastSwap sets CPU/GPU floors
-extern "C" volatile uint32_t opd2515_fb_idle_fps   = 0u; // 0=off (native 120Hz always, product default); 24..90=experiment-only pacing
-extern "C" volatile uint32_t opd2515_ui_vrr_en     = 0u; // 0=obey vsync-fixed, 1=expose 24..hz VRR range
+extern "C" volatile uint32_t opd2515_fb_idle_fps         = 0u;    // 0=off (native 120Hz always); 24..90=non-touch pacing
+extern "C" volatile uint64_t opd2515_fb_idle_pace_packed = 0ULL;  // atomic (afterMs << 32) | fps (tear-free mirror)
+extern "C" volatile uint32_t opd2515_ui_vrr_en           = 0u;    // 0=obey vsync-fixed, 1=expose 24..hz VRR range
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
 extern "C" volatile uint64_t opd2515_ui_hid_abs;
+extern "C" uint32_t opd2515_power_mode_get(void);
+extern "C" int      opd2515_audio_dp_is_running(void);
 extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, uint8_t *outSuspended,
                                         uint32_t *outDecSessions, uint32_t *outEncSessions,
                                         uint64_t *outFramesOut, uint64_t *outErrors, uint32_t *outCbFsr);
+extern "C" void opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunning,
+                                        uint8_t *outSpkActive, uint8_t *outMicActive,
+                                        uint32_t *outRate, uint64_t *outBadSel);
 
+#include "Opd2515DispIdle.h"
+extern "C" uint32_t opd2515_dpu_get_fps(void);
+extern "C" uint32_t opd2515_dpu_get_cur_fps(void);
+extern "C" void     opd2515_dpu_sync_idle_pace(uint32_t fps);
 extern "C" uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs) {
-    uint32_t fps = __atomic_load_n(&opd2515_fb_idle_fps, __ATOMIC_RELAXED);
-    if (fps < 15u || fps >= 120u) return 0u;
+    const uint64_t packed = __atomic_load_n(&opd2515_fb_idle_pace_packed, __ATOMIC_ACQUIRE);
+    const uint32_t fps = opd2515_dispidle::unpackIdlePaceFps(packed);
+    const uint32_t afterMs = opd2515_dispidle::unpackIdlePaceAfterMs(packed);
+    if (fps < 15u || afterMs == 0u) return 0u;
+    const bool powerFree = (opd2515_power_mode_get() == 2u); // kPowerFree
+    if (powerFree) return 0u;
     const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
     const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
-    auto recent = [&](uint64_t t, uint64_t ms) -> bool {
-        if (t == 0ULL || nowAbs <= t) return false;
-        uint64_t ns = 0ULL;
-        absolutetime_to_nanoseconds(nowAbs - t, &ns);
-        return ns < ms * NSEC_PER_MSEC;
-    };
-    if (recent(touchAbs, 800ULL) || recent(hidAbs, 800ULL)) return 0u;
+    uint64_t nowNs = 0ULL, touchNs = 0ULL, hidNs = 0ULL;
+    absolutetime_to_nanoseconds(nowAbs, &nowNs);
+    if (touchAbs != 0ULL) absolutetime_to_nanoseconds(touchAbs, &touchNs);
+    if (hidAbs != 0ULL) absolutetime_to_nanoseconds(hidAbs, &hidNs);
     uint32_t dec = 0u, enc = 0u;
+    uint8_t spkActive = 0u;
     opd2515_video_get_hwmon(nullptr, nullptr, nullptr, &dec, &enc, nullptr, nullptr, nullptr);
-    if ((dec > 0u || enc > 0u) && fps < 60u) fps = 60u;
-    const uint32_t periodNs = 1000000000u / fps;
-    // Wake ~4.17 ms (half a 120 Hz TE) before target so DPU latches cleanly on the exact harmonic TE.
-    return (periodNs > 5000000u) ? (periodNs - 4166667u) : 0u;
+    opd2515_audio_get_hwmon(nullptr, nullptr, &spkActive, nullptr, nullptr, nullptr);
+    const bool mediaActive = (dec > 0u) || (enc > 0u) || (spkActive != 0u) || (opd2515_audio_dp_is_running() != 0);
+    return opd2515_dispidle::computeIdlePaceNs(
+        fps, afterMs, opd2515_dpu_get_fps(), opd2515_dpu_get_cur_fps(),
+        nowNs, touchNs, hidNs, mediaActive, powerFree);
 }
 extern "C" void opd2515_psci_idle_set_ui_until(uint64_t abs_deadline);
 
@@ -901,7 +914,7 @@ static int opd2515FbUsbconCmd(const char *line) {
             uint32_t v = 0u;
             while (*p >= '0' && *p <= '9') { v = v * 10u + static_cast<uint32_t>(*p - '0'); p++; }
             if (v == 0u || (v >= 24u && v <= 90u)) {
-                __atomic_store_n(&opd2515_fb_idle_fps, v, __ATOMIC_RELEASE);
+                opd2515_dpu_sync_idle_pace(v);
             }
         }
         sm8845_usbcon_printf("\r\n[fb] idle_fps=%u (0=off/120Hz, 24..90=non-touch pacing)\r\n",
