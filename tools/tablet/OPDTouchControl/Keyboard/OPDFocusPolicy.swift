@@ -102,7 +102,10 @@ struct OPDFocusTracker {
     /// (pre-refactor: unconditional update); the notify event fires only when
     /// the focused element actually changed. `suppressDisplay` withholds the
     /// auto-show offer ONLY — the notify event still fires (M13 invariant).
-    mutating func applyEditable(elemHash: UInt, kind: OPDInputContextKind, suppressDisplay: Bool) -> OPDFocusDecision {
+    /// `autoPopupEnabled` (M17) likewise withholds the auto-show offer ONLY:
+    /// with the setting off the notify event still fires, so the M7 focus token
+    /// keeps moving on same-app field switches (the phone buffer clears).
+    mutating func applyEditable(elemHash: UInt, kind: OPDInputContextKind, suppressDisplay: Bool, autoPopupEnabled: Bool = true) -> OPDFocusDecision {
         contextKind = kind
         var notify = false
         if elemHash != focusedHash {
@@ -116,7 +119,7 @@ struct OPDFocusTracker {
         return OPDFocusDecision(foundEditable: true,
                                 notifyContextChanged: notify,
                                 contextKind: contextKind,
-                                autoShow: !dismissed && !suppressDisplay,
+                                autoShow: !dismissed && !suppressDisplay && autoPopupEnabled,
                                 autoHide: false)
     }
 
@@ -124,9 +127,10 @@ struct OPDFocusTracker {
     /// .normal; when hiding is allowed (and not blocked by secure input / recent
     /// typing) the hash resets and the auto-hide is offered — `suppressDisplay`
     /// withholds the hide ONLY, the notify event still fires (M13 invariant).
-    /// Repeated non-editable inspections re-notify every time (pre-refactor
-    /// semantics: no hash-change gate on this branch).
-    mutating func applyNonEditable(allowHide: Bool, secureEventInput: Bool, typingRecently: Bool, suppressDisplay: Bool) -> OPDFocusDecision {
+    /// `autoPopupEnabled` (M17) likewise withholds the hide ONLY. Repeated
+    /// non-editable inspections re-notify every time (pre-refactor semantics:
+    /// no hash-change gate on this branch).
+    mutating func applyNonEditable(allowHide: Bool, secureEventInput: Bool, typingRecently: Bool, suppressDisplay: Bool, autoPopupEnabled: Bool = true) -> OPDFocusDecision {
         contextKind = .normal
         guard allowHide, !secureEventInput, !typingRecently else {
             return OPDFocusDecision(foundEditable: false,
@@ -141,6 +145,6 @@ struct OPDFocusTracker {
                                 notifyContextChanged: true,
                                 contextKind: contextKind,
                                 autoShow: false,
-                                autoHide: !suppressDisplay)
+                                autoHide: !suppressDisplay && autoPopupEnabled)
     }
 }

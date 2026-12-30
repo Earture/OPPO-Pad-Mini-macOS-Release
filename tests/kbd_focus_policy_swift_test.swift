@@ -5,7 +5,9 @@
 //      decision site through one seam).
 //   2. The focus tracker's observation bookkeeping (hash / context / notify
 //      events → phone focus token + panel context reset) ALWAYS runs — the
-//      M13 invariant: display suppression never freezes observation.
+//      M13 invariant: display suppression never freezes observation, and the
+//      M17 invariant: the auto-popup setting never freezes it either (same-app
+//      field switches must still bump the phone focus token).
 //      Expected vectors come from the feature contract (design §7/§12:
 //      "no virtual keyboard pops while the phone types" + M7 "token bumps on
 //      every observed focus change"), not from the implementation.
@@ -137,18 +139,39 @@ private func testTrackerStateHelpers() {
     check(t3.contextKind == .password, "adoptContext overrides the tracked kind")
 }
 
+private func testTrackerAutoPopupOffObservation() {
+    // M17 (same-app field-switch clear): with the auto-popup setting OFF the
+    // observation path must still notify (phone focus token + panel context
+    // reset) — only the auto-show/hide offers are withheld. Pre-fix the monitor
+    // early-returned above the tracker on this setting, freezing the token on
+    // same-app field switches (the phone buffer never cleared).
+    var t = OPDFocusTracker()
+    _ = t.applyEditable(elemHash: 701, kind: .normal, suppressDisplay: false, autoPopupEnabled: false)
+    let d = t.applyEditable(elemHash: 702, kind: .url, suppressDisplay: false, autoPopupEnabled: false)
+    check(d.notifyContextChanged && !d.autoShow && d.foundEditable,
+          "auto-popup OFF + field switch: observation notifies, show withheld")
+    check(t.focusedHash == 702 && t.contextKind == .url,
+          "tracker state stays fresh with auto-popup OFF")
+
+    let dn = t.applyNonEditable(allowHide: true, secureEventInput: false, typingRecently: false,
+                                suppressDisplay: false, autoPopupEnabled: false)
+    check(dn.notifyContextChanged && !dn.autoHide,
+          "auto-popup OFF non-editable: notify survives, hide withheld")
+}
+
 @main
 struct KbdFocusPolicySwiftTest {
     static func main() {
         testSuppressionPolicy()
         testTrackerEditable()
         testTrackerObservationSurvivesSuppression()
+        testTrackerAutoPopupOffObservation()
         testTrackerNonEditable()
         testTrackerStateHelpers()
         if failures > 0 {
             fputs("kbd_focus_policy_swift_test: \(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: kbd_focus_policy_swift_test (suppression seam + focus-tracker observation/state machine, M13 decoupling GREEN)")
+        print("PASS: kbd_focus_policy_swift_test (suppression seam + focus-tracker observation/state machine, M13 decoupling + M17 auto-popup observation GREEN)")
     }
 }

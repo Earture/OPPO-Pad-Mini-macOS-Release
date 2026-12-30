@@ -65,16 +65,37 @@ final class OPDFocusMonitor {
     private var focusTracker = OPDFocusTracker()
     var lastInputContextKind: OPDInputContextKind { focusTracker.contextKind }
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
-    /// Side-channel broadcast (M7, §7): fires on every observed focus change,
-    /// independent of the single-slot `onFocusedElementChanged` consumer
-    /// (OPDKeyboardPanel owns it). The store bumps the phone page's focus
-    /// token from here so the phone buffer clears when the tablet switches
-    /// input field.
+    /// Side-channel broadcast (M7, §7): fires when the tablet's focus identity
+    /// has SETTLED on a different field, independent of the single-slot
+    /// `onFocusedElementChanged` consumer (OPDKeyboardPanel owns it). The store
+    /// bumps the phone page's focus token from here so the phone buffer clears
+    /// when the tablet switches input field. M17: the fire is deferred behind a
+    /// settle re-inspection (`scheduleTokenConfirmation`) — value changes inside
+    /// one field (e.g. the remote paste) make WebKit's AX state flicker, and an
+    /// immediate fire would clear the phone buffer mid-typing.
     var onAnyFocusChanged: (() -> Void)?
+    /// The focus identity the phone token last confirmed (M17): the settle probe
+    /// compares against this, so same-field churn never re-fires the token.
+    private var confirmedFocusHash: UInt = 0
+    private var confirmFocusWork: DispatchWorkItem?
 
     private func notifyFocusedElementChanged(_ kind: OPDInputContextKind) {
-        onAnyFocusChanged?()
         onFocusedElementChanged?(kind)
+        scheduleTokenConfirmation()
+    }
+
+    /// M17: re-inspect the system-wide focused element 200 ms after a notify
+    /// candidate and fire `onAnyFocusChanged` only when the settled identity
+    /// differs from the last confirmed one (a real field switch / departure).
+    private func scheduleTokenConfirmation() {
+        confirmFocusWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.confirmFocusWork = nil
+            self.evaluateSystemFocusedElementAsync(trigger: "tokenSettle", allowHide: false)
+        }
+        confirmFocusWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: work)
     }
 
     var onScreenLockedDetected: (() -> Void)?
@@ -243,7 +264,7 @@ final class OPDFocusMonitor {
                 // without firing didActivateApplicationNotification; probe system-wide focus!
                 for delay in [0.08, 0.25, 0.50] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible, AXIsProcessTrusted() else { return }
+                        guard let self, let kbd = self.keyboard, !kbd.isVisible, AXIsProcessTrusted() else { return }
                         self.evaluateSystemFocusedElementAsync(trigger: "deactivate_focus", allowHide: false)
                     }
                 }
@@ -354,7 +375,6 @@ final class OPDFocusMonitor {
                         self.scheduleDoubleTapUpFollowup(at: loc, allowSelfPid: isLocal)
                     }
                 }
-                guard kbd.autoPopupEnabled else { return }
                 self.mouseDownCheckWork?.cancel()
                 self.mouseDownCheckWork = nil
                 self.scheduleSecureInputBurst(trigger: "tap_secure")
@@ -555,11 +575,9 @@ final class OPDFocusMonitor {
 
     func refreshSettingAndTrust() {
         guard isStarted else { return }
-        if !(keyboard?.autoPopupEnabled ?? false) {
-            cancelPendingDebounces()
-            detachObserver()
-            return
-        }
+        // M17: the auto-popup setting gates DISPLAY only (every show/hide site
+        // self-gates); keep the observer and front-app evaluation mounted so the
+        // M7 focus token keeps moving with the setting off.
         if let front = NSWorkspace.shared.frontmostApplication {
             handleFrontAppChanged(pid: front.processIdentifier)
         }
@@ -569,7 +587,7 @@ final class OPDFocusMonitor {
         let myPID = ProcessInfo.processInfo.processIdentifier
         if pid == 0 || pid == myPID { return }
 
-        guard let kbd = keyboard, kbd.autoPopupEnabled else {
+        guard let kbd = keyboard else {
             detachObserver()
             return
         }
@@ -581,6 +599,7 @@ final class OPDFocusMonitor {
         let switched = (pid != activePID)
         if switched {
             focusTracker.clearSuppression()
+            confirmedFocusHash = 0
         }
 
         // Fast path: query focused element FIRST so keyboard pops immediately
@@ -640,7 +659,7 @@ final class OPDFocusMonitor {
     }
 
     private func handleAXNotification(name: String, element: AXUIElement) {
-        guard let kbd = keyboard, kbd.autoPopupEnabled, AXIsProcessTrusted() else { return }
+        guard let kbd = keyboard, AXIsProcessTrusted() else { return }
         let t0 = CACurrentMediaTime()
         if name == (kAXFocusedUIElementChangedNotification as String) {
             // If a non-activating overlay (e.g. Spotlight) currently owns keyboard focus,
@@ -711,7 +730,7 @@ final class OPDFocusMonitor {
             kbd.clearCompositionOnExternalTap()
         }
 
-        guard !isLocal, kbd.autoPopupEnabled, !kbd.isVisible else { return }
+        guard !isLocal, !kbd.isVisible else { return }
         scheduleEarlyMouseDownCheck(at: loc)
     }
 
@@ -977,6 +996,7 @@ final class OPDFocusMonitor {
                 self.hideWork?.cancel()
                 self.hideWork = nil
                 self.focusTracker.adoptFocusedHash(res.elemHash)
+                self.confirmedFocusHash = res.elemHash
                 self.lastFocusedElement = res.element
                 self.lastFocusedPID = res.pid
                 self.lastFocusedFrameInScreen = focusedAppKit
@@ -1002,7 +1022,7 @@ final class OPDFocusMonitor {
     private func scheduleEarlyMouseDownCheck(at loc: NSPoint? = nil) {
         mouseDownCheckWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible else { return }
+            guard let self, let kbd = self.keyboard, !kbd.isVisible else { return }
             guard AXIsProcessTrusted() else { return }
             self.evaluateSystemFocusedElementAsync(trigger: "mouseDown", allowHide: false, clickLoc: loc)
         }
@@ -1011,7 +1031,7 @@ final class OPDFocusMonitor {
     }
 
     private func reevaluateAfterExternalTap(at loc: NSPoint? = nil) {
-        guard let kbd = keyboard, kbd.autoPopupEnabled, AXIsProcessTrusted() else { return }
+        guard let kbd = keyboard, AXIsProcessTrusted() else { return }
         evaluateSystemFocusedElementAsync(trigger: "mouseUp", allowHide: true, scheduleFollowupIfMiss: true, clickLoc: loc)
         if let front = NSWorkspace.shared.frontmostApplication {
             let pid = front.processIdentifier
@@ -1024,7 +1044,7 @@ final class OPDFocusMonitor {
     private func scheduleShortFollowupCheck() {
         tapFollowupWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible else { return }
+            guard let self, let kbd = self.keyboard, !kbd.isVisible else { return }
             guard AXIsProcessTrusted() else { return }
             self.evaluateSystemFocusedElementAsync(trigger: "followup", allowHide: false)
         }
@@ -1169,7 +1189,7 @@ final class OPDFocusMonitor {
         tStart: CFTimeInterval,
         allowHide: Bool
     ) -> Bool {
-        guard let kbd = keyboard, kbd.autoPopupEnabled else { return false }
+        guard let kbd = keyboard else { return false }
         // M13 (audit item 5): the phone/external-keyboard peer gates DISPLAY only.
         // Pre-refactor this early-returned ABOVE the bookkeeping, so while a phone
         // session was active the focused hash / context kind froze and the M7
@@ -1177,6 +1197,10 @@ final class OPDFocusMonitor {
         // when the phone was typing. Now the observation always runs; only the
         // show/hide offers are screened by the suppression seam. Pending hides are
         // cancelled while suppressed so a visible keyboard keeps its state (as before).
+        // M17: the auto-popup setting likewise gates DISPLAY only — with
+        // KbdAutoPopupEnabled=0 this guard used to early-return ABOVE the
+        // bookkeeping, freezing the M7 focus token on same-app field switches
+        // (the phone buffer never cleared while the phone was typing).
         let suppressDisplay = isDisplaySuppressed
         if suppressDisplay {
             cancelPendingDebounces()
@@ -1198,8 +1222,16 @@ final class OPDFocusMonitor {
             }
             let decision = focusTracker.applyEditable(elemHash: res.elemHash,
                                                       kind: res.inputContextKind,
-                                                      suppressDisplay: suppressDisplay)
-            if decision.notifyContextChanged {
+                                                      suppressDisplay: suppressDisplay,
+                                                      autoPopupEnabled: kbd.autoPopupEnabled)
+            if trigger == "tokenSettle" {
+                // M17: settle probe — the phone token fires only when the
+                // settled identity differs from the last confirmed one.
+                if res.elemHash != confirmedFocusHash {
+                    confirmedFocusHash = res.elemHash
+                    onAnyFocusChanged?()
+                }
+            } else if decision.notifyContextChanged {
                 notifyFocusedElementChanged(decision.contextKind)
             }
             if decision.autoShow {
@@ -1227,8 +1259,15 @@ final class OPDFocusMonitor {
             let decision = focusTracker.applyNonEditable(allowHide: allowHide,
                                                           secureEventInput: IsSecureEventInputEnabled(),
                                                           typingRecently: kbd.isTypingRecently,
-                                                          suppressDisplay: suppressDisplay)
-            if decision.notifyContextChanged {
+                                                          suppressDisplay: suppressDisplay,
+                                                          autoPopupEnabled: kbd.autoPopupEnabled)
+            if trigger == "tokenSettle" {
+                // M17: focus settled off every editable field → real departure.
+                if confirmedFocusHash != 0 {
+                    confirmedFocusHash = 0
+                    onAnyFocusChanged?()
+                }
+            } else if decision.notifyContextChanged {
                 notifyFocusedElementChanged(decision.contextKind)
             }
             if decision.autoHide {
@@ -1428,6 +1467,8 @@ final class OPDFocusMonitor {
         mouseDownCheckWork = nil
         tapFollowupWork?.cancel()
         tapFollowupWork = nil
+        confirmFocusWork?.cancel()
+        confirmFocusWork = nil
         cancelDoubleTapBurst()
         pendingDoubleTapUpCheck = false
         cancelSecureChecks()
