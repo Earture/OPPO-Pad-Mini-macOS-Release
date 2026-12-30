@@ -40,7 +40,7 @@ App (Swift) ──OPDTouchBridge.sendKeyStateMods──▶ Feature Report 7 (kKb
 
 1. **平板**：设置 →「手机键盘」Section（新增，模板 = OTG 开关 `OPDSettingsViews.swift:640-662`）→ 开启监听 → 页面显示 **PIN + URL/IP**（mDNS `http://OPPO-Pad-Mini.local:8765/`，兜底 `http://<IP>:8765/`）。
 2. **手机**：Safari 打开该 URL → 首次要求输入 PIN → 页面就绪。
-3. **打字**：点页面输入区 → iOS 键盘弹出 → 逐字输入 → 页面把字符流 POST 到平板 → 平板前台出字；**手机键盘的 Return 与 Backspace（删除）键在页面 `keydown` 实时转发为平板 `enter` / `backspace` 键**（非按钮单独点击；待发送文本与键事件合并进同一请求，服务器按序解码；IME 组字期间不转发，Enter = 确认候选）；方向/Cmd 键行按物理键语义注入。
+3. **打字**：点页面输入区 → iOS 键盘弹出 → 逐字输入 → 页面把字符流 POST 到平板 → 平板前台出字；**手机键盘的 Return 与 Backspace（删除）键在页面 `keydown` 实时转发为平板 `enter` / `backspace` 键**（非按钮单独点击；待发送文本与键事件合并进同一请求，服务器按序解码；IME 组字期间不转发，Enter = 确认候选）；方向/Cmd 键行按物理键语义注入；**平板切换输入框时页面缓冲自动清空**（§7 focus 令牌）。
 4. **状态**：平板 popover 显示「iPhone 正在输入 · 已连接」；断连自动恢复；第二台手机连入时按属主规则处理（§6）。
 5. **键盘让位**：会话激活期间虚拟键盘保持收起（与外接硬件键盘同一策略面）；会话结束自动恢复原行为 —— 不破坏原键盘。
 6. **模式切换开关**：页面顶部「手机键盘 ⇄ 本机触屏」一键切换 —— 切到本机时 `local:false` 释放属主（`peer=0`，虚拟键盘恢复，手机连接保留），切回时 `local:true` 即时重认；`/status` 的 `local` 位回显当前模式。
@@ -53,7 +53,7 @@ iPhone Safari（页面 = OPDTouchControl Resources 内置，随 app 分发）
    ▼
 OPDRemoteServer.swift（NWListener，常驻）
    ├─ OPDRemoteProto.swift   纯 Codable 协议解码 + usage 名→码映射   [Gate C 真源码单测]
-   ├─ PIN 校验 / 单键盘属主 / hello-ping 保活 / 状态回调
+   ├─ PIN 校验 / 单键盘属主 / hello-ping 保活 / 状态回调 / focus 令牌
    ▼
 OPDRemoteInjector.swift（事件 → 注入计划）
    ├─ ASCII/控制键 → OPDTouchBridge.sendKeyStateMods（Feature Report 7）  [已实证]
@@ -64,6 +64,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 - **键盘让位（不破坏原键盘）**：`OPDRemoteServer` 维护单一 `remoteKeyboardActive` 状态 → 挂进 `OPDLiquidGlassUI` store（`:80` 旁新增 `@Published`）+ bridge `remoteKeyboardActive` 属性 → **全部既有判定面 OR 入**（M2 实测修正：不止两处 —— `OPDFocusMonitor` 的 4 处 auto-popup 静默判定 `:544/:812/:1178/:1402` 也必须挂，否则焦点驱动自动弹出仍会弹）：统一读 bridge 计算属性 `hasKeyboardPeer`（= 外部硬件键盘 ∥ 手机会话）+ `store.remoteKeyboardActive`（SwiftUI 侧），覆盖 `OPDSettingsViews.swift:741`、`Onboarding/OPDOnboardingViews.swift:1430`、`OPDLiquidGlassUI.swift:1291`、`OPDKeyboardPanel.swift:1548`。键盘 UI 零分支、零改动。
 
 - 监听器只**发布** mDNS（`NetService` publish，`_opdremote._tcp`），手机发起连接 —— 发布不触发 Local Network TCC（若 macOS 弹一次授权，接受即可；页面加载由手机侧发起，平板无需 TCC）。
+- **Focus 令牌（M7）**：`/status` 回 `focus` = `<frontmost-pid>:<seq>` —— 由 NSWorkspace 激活通知（App 切换，恒通）+ `OPDFocusMonitor.onAnyFocusChanged` 旁路回调（换框；同 App 内换框依赖 AX 信任，`trusted=0` 时可能不触发 —— §7 已知缺口）抬升。页面 3 s 轮询比对，变化即清手机缓冲（`pad`+`sent`；首 poll 只建基线不清空）。
 - 单向流 → **HTTP POST 足够**，无 WebSocket、无长连接保活负担；`NWListener` 常驻不依赖任何连接。
 
 ## 5. 协议规格（`OPDRemoteProto.swift`，纯 Swift + Codable + Sendable）
@@ -109,6 +110,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 | 多平板同网段 | 每平板独立监听 + 独立属主；mDNS 实例名带每平板 4-hex 标识（`OPPO-Pad-Mini Keyboard (xxxx)`），`/status` 回 `tablet` 位，页面显示 `tablet · xxxx`；设置页提示用本机 IP 精确指向（mDNS 名可能重复） | §6 |
 | 手机打开列表混入不可达 IP | 设置页手机 URL 只列 LAN/热点地址；169.254/16 链本地（USB-C Mac 直连链）经 `phoneURL` 剔除 —— 手机在 Wi-Fi 网段路由不到 | RFC 3927；2026-12-30 用户现场反馈 |
 | mDNS URL 行端口带千分位（`8,765`） | 端口经 `mdnsURL` seam 纯 Swift 内插建串；`Text` 字面量插值（LocalizedStringKey/`String(localized:)`）按 locale 分组整数（主机探针实证：`…:\(8765)/` → `…:8,765/`），M4 只修了 TextField `.number.grouping(.never)` 路径，漏了此路径 | macOS 26 SDK 行为；2026-12-30 用户现场反馈 |
+| 平板切换输入框 | 手机缓冲自动清空：`/status` `focus` 令牌（`<pid>:<seq>`）比对，变化即清 `pad`+`sent`（首 poll 只建基线）；App 切换经 NSWorkspace 激活通知（恒通），同 App 内换框经 `OPDFocusMonitor` 旁路回调（AX 信任受限期可能不触发 —— 已知缺口） | M7；2026-12-30 用户反馈 |
 | 屏幕旋转 | 页面与注入均旋转无关 | 无 |
 | 双 IME 冲突 | 手机侧 IME 组字 → 只发**最终文本**（不走键码） | 避免平板二次 IME 介入，语义干净 |
 
@@ -127,7 +129,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 
 **Gate C（Red→Green，真源码）**
 - `tests/remote_proto_swift_test.swift` 直接编译生产 `OPDRemoteProto.swift`（同 `kbd_engine_swift_test.swift:1-7` 模式，禁抄写副本）。
-- 覆盖：text/key/combo 解码、PIN 校验、版本 fail-closed、超限拒绝、CJK round-trip、`usage` 名→码映射（USB HID v1.22 规范向量）、批量信封、`local` 切换事件（含缺 `active`/非 bool fail-closed）、注入计划保序（`local` 无注入）、端口格式 spec 向量、`mdnsURL` 端口无分组向量、`phoneURL` 可达性（RFC 3927 链本地剔除，同源编译 `OPDRemoteServer.swift`）。
+- 覆盖：text/key/combo 解码、PIN 校验、版本 fail-closed、超限拒绝、CJK round-trip、`usage` 名→码映射（USB HID v1.22 规范向量）、批量信封、`local` 切换事件（含缺 `active`/非 bool fail-closed）、注入计划保序（`local` 无注入）、端口格式 spec 向量、`mdnsURL` 端口无分组向量、`statusJSON` focus 位（同源编译，`testStatusFocus`）、`phoneURL` 可达性（RFC 3927 链本地剔除，同源编译 `OPDRemoteServer.swift`）。
 - 接线：`preflight_audit.py` `_run_swift`（`:1312`），照 `l10n_swift_test` 注册（`:1439-1444`）。
 - `check_pr_hygiene.py`：`.swift` SPDX + `tests/*_test.swift` 命名（`:175`）。
 

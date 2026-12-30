@@ -29,6 +29,13 @@ public final class OPDRemoteServer {
     public var port: UInt16 = 8765
     public var manualAccept: Bool = false
 
+    /// Tablet focus token (M7, §7): "<frontmost-pid>:<seq>", bumped by the app
+    /// on every observed focus change (NSWorkspace activation + OPDFocusMonitor
+    /// side-channel). `/status` carries it as `focus`; the phone page clears its
+    /// buffer when it changes (tablet switched input field). Mutated from
+    /// MainActor, read on the server queue — same contract as `pin`.
+    public var focusToken: String = ""
+
     /// Per-tablet identity (persisted random 4-hex, stable across launches):
     /// disambiguates several tablets on one LAN segment — mDNS instance name
     /// + `/status` `tablet` bit (§7 of the design doc).
@@ -324,6 +331,19 @@ public final class OPDRemoteServer {
     }
 
     private func statusJSON(requestedOwner: String? = nil) -> Data {
+        Self.statusJSON(ownerID: ownerID, ownerName: ownerName, pageVersion: pageVersion,
+                        manualAccept: manualAccept, accepted: ownerAccepted,
+                        localMode: ownerLocalMode, tabletID: tabletID,
+                        focusToken: focusToken, requestedOwner: requestedOwner)
+    }
+
+    /// Pure `/status` JSON seam (host test compiles the same source, Red→Green):
+    /// `focus` carries the tablet's focus token so the phone page can clear its
+    /// buffer when the tablet switches input field (§7).
+    public static func statusJSON(ownerID: String?, ownerName: String, pageVersion: Int?,
+                                  manualAccept: Bool, accepted: Bool, localMode: Bool,
+                                  tabletID: String, focusToken: String,
+                                  requestedOwner: String? = nil) -> Data {
         var you: Any = NSNull()
         if ownerID != nil {
             you = (requestedOwner ?? "") == ownerID ? "owner" : "other"
@@ -334,10 +354,11 @@ public final class OPDRemoteServer {
             "owner": ownerName,
             "pageVersion": pageVersion ?? NSNull(),
             "manualAccept": manualAccept,
-            "accepted": ownerAccepted,
-            "local": ownerLocalMode,
+            "accepted": accepted,
+            "local": localMode,
             "you": you,
             "tablet": tabletID,
+            "focus": focusToken,
         ]
         return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
     }

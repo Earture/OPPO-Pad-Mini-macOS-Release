@@ -87,6 +87,18 @@ final class OPDFocusMonitor {
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
+    /// Side-channel broadcast (M7, §7): fires on every observed focus change,
+    /// independent of the single-slot `onFocusedElementChanged` consumer
+    /// (OPDKeyboardPanel owns it). The store bumps the phone page's focus
+    /// token from here so the phone buffer clears when the tablet switches
+    /// input field.
+    var onAnyFocusChanged: (() -> Void)?
+
+    private func notifyFocusedElementChanged(_ kind: OPDInputContextKind) {
+        onAnyFocusChanged?()
+        onFocusedElementChanged?(kind)
+    }
+
     var onScreenLockedDetected: (() -> Void)?
     var onScreenUnlockedDetected: (() -> Void)?
     var onInputProtectionChecked: ((Bool) -> Void)?
@@ -532,13 +544,13 @@ final class OPDFocusMonitor {
         // A manually opened keyboard stays visible across field changes. Restore
         // the input context even when automatic pop-up and AX observation are off.
         if prev && !nowSecure && keyboard?.isVisible == true {
-            onFocusedElementChanged?(lastInputContextKind == .password ? .normal : lastInputContextKind)
+            notifyFocusedElementChanged(lastInputContextKind == .password ? .normal : lastInputContextKind)
         }
 
         if !prev && nowSecure {
             // Even if the keyboard is already visible (or autoPopup is off), immediately enforce
             // password context so candidates/predictions are hidden and Shift one-shot is cleared.
-            onFocusedElementChanged?(.password)
+            notifyFocusedElementChanged(.password)
             guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
             cancelSecureChecks()
             if kbd.silenceOnExternalKeyboard && (bridge?.hasKeyboardPeer ?? false) { return }
@@ -1201,7 +1213,7 @@ final class OPDFocusMonitor {
                     suppressedElementHash = 0
                 }
                 currentFocusedHash = res.elemHash
-                onFocusedElementChanged?(res.inputContextKind)
+                notifyFocusedElementChanged(res.inputContextKind)
             }
             if suppressedElementHash == res.elemHash {
                 return true
@@ -1233,7 +1245,7 @@ final class OPDFocusMonitor {
                 }
                 currentFocusedHash = 0
                 suppressedElementHash = 0
-                onFocusedElementChanged?(.normal)
+                notifyFocusedElementChanged(.normal)
                 scheduleAutoHide()
             }
             return false

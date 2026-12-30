@@ -173,6 +173,27 @@ private func testMdnsURL() {
           "mDNS URL has no thousands separator")
 }
 
+// MARK: - /status focus token (phone buffer clear on field switch)
+
+private func testStatusFocus() {
+    // The phone page clears its buffer when the tablet switches input field:
+    // /status carries the focus token. Red→Green: pre-M7 JSON had no `focus`.
+    let data = OPDRemoteServer.statusJSON(ownerID: nil, ownerName: "", pageVersion: nil,
+                                          manualAccept: false, accepted: false,
+                                          localMode: false, tabletID: "29c7",
+                                          focusToken: "501:7")
+    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    check(obj?["focus"] as? String == "501:7", "status JSON carries the focus token")
+    check(obj?["tablet"] as? String == "29c7", "status JSON keeps the tablet bit")
+    check(obj?["you"] is NSNull, "no owner → you stays null")
+    let empty = OPDRemoteServer.statusJSON(ownerID: nil, ownerName: "", pageVersion: nil,
+                                           manualAccept: false, accepted: false,
+                                           localMode: false, tabletID: "29c7",
+                                           focusToken: "")
+    let obj2 = (try? JSONSerialization.jsonObject(with: empty)) as? [String: Any]
+    check(obj2?["focus"] as? String == "", "empty token stays an empty string (page baseline)")
+}
+
 // MARK: - Phone URL reachability (link-local exclusion, RFC 3927)
 
 private func testPhoneURLReachability() {
@@ -217,6 +238,7 @@ struct RemoteProtoSwiftTestMain {
         testLocalToggle()
         testPortFormatting()
         testMdnsURL()
+        testStatusFocus()
         testPhoneURLReachability()
         testInjectionPlans()
 
@@ -224,6 +246,6 @@ struct RemoteProtoSwiftTestMain {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (11/11 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + phone URL reachability + injection plans GREEN)")
+        print("PASS: remote_proto_swift_test (12/12 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + phone URL reachability + injection plans GREEN)")
     }
 }

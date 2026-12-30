@@ -120,6 +120,19 @@ final class TouchControlStore: ObservableObject {
     var onRemoteKeyboardActive: ((Bool) -> Void)?
 
     let remoteServer = OPDRemoteServer()
+
+    // Phone-as-keyboard (M7, §7): focus token — "<frontmost-pid>:<seq>", bumped
+    // on every observed focus change (NSWorkspace activation + OPDFocusMonitor
+    // side-channel). /status carries it as `focus`; the phone page clears its
+    // buffer when it changes (tablet switched input field).
+    private var remoteFocusSeq: UInt64 = 0
+    private var remoteFocusObserver: NSObjectProtocol?
+
+    func bumpRemoteFocusToken() {
+        remoteFocusSeq += 1
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        remoteServer.focusToken = "\(pid):\(remoteFocusSeq)"
+    }
     lazy var remoteInjector = OPDRemoteInjector(bridge: bridge)
     let unlockStore = OPDUnlockSettingsStore()
     lazy var windowLayout = OPDWindowLayout()
@@ -250,6 +263,19 @@ final class TouchControlStore: ObservableObject {
                 self.remoteOwnerName = s.ownerName
             }
         }
+        // M7 (§7): focus-token sources — app activation (always-on, zero
+        // polling) + the focus monitor side-channel (field changes; AX-path
+        // coverage depends on Accessibility trust, known gap §7). The initial
+        // bump establishes the baseline token the page compares against.
+        if let observer = remoteFocusObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        remoteFocusObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.bumpRemoteFocusToken() }
+        }
+        bumpRemoteFocusToken()
         remotePin = UserDefaults.standard.string(forKey: Self.prefRemotePin) ?? "1234"
         remotePort = max(1, min(65535, UserDefaults.standard.object(forKey: Self.prefRemotePort) as? Int ?? 8765))
         remoteManualAccept = UserDefaults.standard.bool(forKey: Self.prefRemoteManualAccept)
@@ -261,6 +287,10 @@ final class TouchControlStore: ObservableObject {
     func stop() {
         bridge.stop()
         remoteServer.stop()
+        if let observer = remoteFocusObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            remoteFocusObserver = nil
+        }
     }
 
     func syncFromBridge() {
@@ -758,6 +788,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         kbd.focusMonitor = focus
         kbdController = kbd
         focusMonitor = focus
+        // M7 (§7): phone-page focus token — bump on every observed focus change
+        // so the phone buffer clears when the tablet switches input field.
+        focus.onAnyFocusChanged = { [weak self] in
+            Task { @MainActor in self?.store.bumpRemoteFocusToken() }
+        }
         kbd.onManualDismiss = { [weak focus] in focus?.noteManualDismiss() }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
 

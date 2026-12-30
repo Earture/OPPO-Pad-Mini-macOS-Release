@@ -49,17 +49,6 @@
     <div id="localHint" class="hidden">本机触屏模式 — 平板虚拟键盘已恢复，手机输入暂停</div>
     <textarea id="pad" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Type here — text lands in the tablet's focused field"></textarea>
     <div class="row">
-      <button data-key="enter">⏎</button>
-      <button data-key="backspace">⌫</button>
-      <button data-key="tab">⇥</button>
-      <button data-key="space">␣</button>
-      <button data-combo="cmd" data-key="a">⌘A</button>
-      <button data-combo="cmd" data-key="c">⌘C</button>
-      <button data-combo="cmd" data-key="v">⌘V</button>
-      <button data-combo="cmd" data-key="z">⌘Z</button>
-      <button data-combo="cmd" data-key="s">⌘S</button>
-    </div>
-    <div class="row">
       <button data-key="leftArrow">←</button>
       <button data-key="upArrow">↑</button>
       <button data-key="downArrow">↓</button>
@@ -71,11 +60,22 @@
       <button data-key="escape">Esc</button>
       <button data-key="forwardDelete">Del</button>
     </div>
+    <div class="row">
+      <button data-key="space">␣</button>
+      <button data-key="backspace">⌫</button>
+      <button data-key="tab">⇥</button>
+      <button data-key="enter">⏎</button>
+      <button data-combo="cmd" data-key="a">⌘A</button>
+      <button data-combo="cmd" data-key="c">⌘C</button>
+      <button data-combo="cmd" data-key="v">⌘V</button>
+      <button data-combo="cmd" data-key="z">⌘Z</button>
+      <button data-combo="cmd" data-key="s">⌘S</button>
+    </div>
   </div>
 
 <script>
   "use strict";
-  var PAGE_VERSION = 1;
+  var PAGE_VERSION = 2;
   var pad = document.getElementById("pad");
   var statusEl = document.getElementById("status");
   var pinCard = document.getElementById("pinCard");
@@ -93,6 +93,7 @@
   var modePhoneBtn = document.getElementById("modePhone");
   var modeLocalBtn = document.getElementById("modeLocal");
   var localHint = document.getElementById("localHint");
+  var lastFocus = null;     // tablet focus token baseline (/status `focus`, M7)
 
   function refreshUI() {
     var locked = localMode || displaced;
@@ -294,6 +295,18 @@
         acceptBtn.classList.toggle("hidden", !(manualAccept && !accepted && you === "owner"));
         if (s.pageVersion && s.pageVersion !== PAGE_VERSION) {
           setStatus("page version mismatch (tablet " + s.pageVersion + ")", "err");
+        }
+        // M7 (§7): the tablet switched input field — clear the phone buffer so
+        // stale text never lands in the next field. First poll only establishes
+        // the baseline (no clear); the token is "<pid>:<seq>" from /status.
+        if (s.focus !== undefined) {
+          if (lastFocus !== null && s.focus !== lastFocus) {
+            clearTimeout(pushTimer);
+            pad.value = "";
+            sent = "";
+            setStatus("tablet field changed — buffer cleared", "");
+          }
+          lastFocus = s.focus;
         }
       })
       .catch(function () { connected = false; setStatus("reconnecting…", "err"); });
