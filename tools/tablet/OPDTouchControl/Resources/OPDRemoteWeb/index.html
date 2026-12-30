@@ -71,9 +71,12 @@
     </div>
   </div>
 
+<script src="opd_remote_core.js"></script>
 <script>
   "use strict";
-  var PAGE_VERSION = 2;
+  // M12: PAGE_VERSION bump — every POST now rides the serial queue and the
+  // core-module draft semantics (stale v2 tabs see the mismatch banner).
+  var PAGE_VERSION = 3;
   var pad = document.getElementById("pad");
   var statusEl = document.getElementById("status");
   var pinCard = document.getElementById("pinCard");
@@ -84,6 +87,8 @@
   var you = "none";       // server truth via /status?owner=: "owner" | "other" | "none"
   var displaced = false;  // another phone holds the keyboard (takeover, §6)
   var sent = "";            // last text acknowledged by the tablet
+  var draftGen = 0;         // M12: bumped on tablet-field switch — stale in-flight
+                            // drafts must not re-seed `sent` after the clear
   var pushTimer = null;
   var localMode = false;    // phone ⇄ tablet switch (server `local` bit is truth)
   var modePending = false;  // a toggle POST is in flight — don't let the poll clobber it
@@ -129,9 +134,10 @@
 
   function setStatus(txt, cls) { statusEl.textContent = txt; statusEl.className = cls || ""; }
 
-  function send(events, cb, extra) {
-    var envelope = { v: 1, pin: pin, owner: owner, name: "Phone", events: events };
-    if (extra) { for (var k in extra) envelope[k] = extra[k]; }
+  // rawSend — the queue's sender: one request per batch. `seq` is the page's
+  // strictly-increasing batch number (wire-observable; decode ignores extras).
+  function rawSend(events, seq, done) {
+    var envelope = { v: 1, pin: pin, owner: owner, name: "Phone", seq: seq, events: events };
     var body = JSON.stringify(envelope);
     fetch("/event", { method: "POST", headers: { "Content-Type": "application/json" }, body: body })
       .then(function (r) {
@@ -157,11 +163,11 @@
           } else {
             setStatus("connected · " + (j.events || events.length) + " events", "ok");
           }
-          if (cb) cb(true);
+          done(true);
         } else if (r.status === 401) {
           pinCard.classList.remove("hidden");
           setStatus("wrong PIN", "err");
-          if (cb) cb(false);
+          done(false);
         } else if (r.status === 409) {
           // Displaced by another phone (takeover, §6): lock the pad, offer
           // one-tap re-pair with the stored code.
@@ -171,7 +177,7 @@
           setStatus("another phone is typing — enter pairing code to take back", "err");
           pinInput.value = pin;
           pinCard.classList.remove("hidden");
-          if (cb) cb(false);
+          done(false);
         } else if (r.status === 403) {
           if (j.error === "rate_limited") {
             // M11: 5 wrong PINs per minute — surface the PIN card so the code can be fixed.
@@ -182,30 +188,71 @@
             // M11: the TABLET approves (settings → Phone as Keyboard); the page just waits.
             setStatus("waiting for accept on the tablet", "err");
           }
-          if (cb) cb(false);
+          done(false);
         } else {
           setStatus("error " + r.status, "err");
-          if (cb) cb(false);
+          done(false);
         }
       })
       .catch(function () {
         connected = false;
         setStatus("reconnecting…", "err");
-        if (cb) cb(false);
+        done(false);
       });
+  }
+
+  // M12 (audit item 4): ONE serial queue for every POST — one in-flight request
+  // at a time, FIFO arrival, strictly increasing batch numbers. Draft text and
+  // real-time keys share the queue: a key always lands AFTER the text it
+  // terminates/edits (no cross-request debounce race); mode toggles and hello
+  // re-pairs order against in-flight typing the same way.
+  var queue = new OPDRemoteCore.SerialQueue(rawSend);
+
+  function send(events, cb) { queue.enqueue(events, cb); }
+
+  // M12: expand events to the wire caps — each text ≤ 4096 UTF-8 bytes at
+  // CHARACTER boundaries (a 1400-汉 paste = 4200 B → 4095+105 B chunks, never a
+  // server-side oversizeText 400), split into ≤ 64-event requests.
+  function expandCapped(events) {
+    var expanded = [];
+    for (var i = 0; i < events.length; i++) {
+      var e = events[i];
+      if (e.type === "text" && OPDRemoteCore.utf8Size(e.text) > OPDRemoteCore.MAX_TEXT_BYTES) {
+        var chunks = OPDRemoteCore.chunkText(e.text, OPDRemoteCore.MAX_TEXT_BYTES);
+        for (var c = 0; c < chunks.length; c++) expanded.push({ type: "text", text: chunks[c] });
+      } else {
+        expanded.push(e);
+      }
+    }
+    var requests = [];
+    for (var s = 0; s < expanded.length; s += OPDRemoteCore.MAX_EVENTS_PER_REQUEST) {
+      requests.push(expanded.slice(s, s + OPDRemoteCore.MAX_EVENTS_PER_REQUEST));
+    }
+    return requests;
+  }
+
+  // M12: lazily-built, capped, serially-sent batch. `build()` runs AT SEND TIME
+  // against the freshest acked `sent` mirror — a job queued behind an in-flight
+  // one never ships a stale delta (pre-M12 the Enter-before-debounce race
+  // duplicated text: the batch was built at enqueue time, before the in-flight
+  // batch's ack landed). Requests ride the serial queue in order; cb fires once
+  // after the LAST request, with the AND of all results.
+  function sendLazy(build, cb) {
+    queue.enqueueBatch(function () {
+      var events = build();
+      if (!events || !events.length) return [];
+      return expandCapped(events);
+    }, cb);
   }
 
   function pushText() {
     var v = pad.value;
     if (!v) return;
-    if (v.indexOf(sent) === 0) {
-      var delta = v.slice(sent.length);
-      if (!delta) return;
-      send([{ type: "text", text: delta }], function (ok) { if (ok) sent = v; });
-    } else {
-      // Edited (not append-only): reset the tablet side and re-send the whole buffer.
-      send([{ type: "clear" }, { type: "text", text: v }], function (ok) { if (ok) sent = v; });
-    }
+    // M12 (audit item 4): append-only deltas vs clear+retype for edited buffers —
+    // the core module decides (same code the Gate C JSC test evaluates).
+    var gen = draftGen;
+    sendLazy(function () { return OPDRemoteCore.buildTextBatch(sent, v); },
+              function (ok) { if (ok && gen === draftGen) sent = v; });
   }
 
   pad.addEventListener("input", function (e) {
@@ -216,26 +263,25 @@
   pad.addEventListener("compositionend", pushText);
 
   // Real-time key sync — Enter (Return) and Backspace (delete) forward as the
-  // tablet's own keys, no separate button click. The pending text debounce is
-  // flushed in the SAME request so the key always lands AFTER the text it
-  // terminates/edits (the server decodes batch events in order — no cross-
-  // request race). preventDefault keeps the phone buffer under our control so
-  // the text-delta tracker never double-sends; Backspace shrinks the buffer
-  // locally so the phone mirror stays in step with the tablet. IME composition
-  // is excluded (the key confirms/edits candidates there, not a keypress).
+  // tablet's own keys, no separate button click. M12: the batch is built by the
+  // core module — pending text flushes in the SAME request (buildTextBatch delta
+  // or clear+retype) with the key LAST, so the key always lands after the text it
+  // terminates/edits (ordered arrival through the serial queue, no cross-request
+  // race). Backspace drops the phone buffer by one UAX #29 GRAPHEME (🙂 is two
+  // UTF-16 code units and dies together — pre-M12 slice(0,-1) left a lone
+  // surrogate); the tablet's own backspace deletes one composed character, so the
+  // mirrors stay in step. preventDefault keeps the buffer under our control; IME
+  // composition is excluded (the key confirms/edits candidates there).
   function sendKeyRealtime(usage, sliceBuffer) {
     clearTimeout(pushTimer);
-    var before = pad.value;
-    var after = sliceBuffer ? before.slice(0, -1) : before;
-    if (sliceBuffer) pad.value = after;
-    var events = [];
-    if (before.length && before.indexOf(sent) === 0 && before.length > sent.length) {
-      events.push({ type: "text", text: before.slice(sent.length) });   // flush pending typed text
-    } else if (before.length && before !== sent) {
-      events.push({ type: "clear" }, { type: "text", text: before });   // edited buffer: reset + retype
-    }
-    events.push({ type: "key", usage: usage });
-    send(events, function (ok) { if (ok) sent = after; });
+    var gen = draftGen;
+    var holder = { after: null };
+    sendLazy(function () {
+        var r = OPDRemoteCore.buildRealtimeBatch(sent, pad.value, usage, sliceBuffer);
+        holder.after = r.after;
+        if (sliceBuffer) pad.value = r.after;   // instant grapheme drop (at send time)
+        return r.events;
+    }, function (ok) { if (ok && gen === draftGen && holder.after !== null) { sent = holder.after; } });
   }
 
   pad.addEventListener("keydown", function (e) {
@@ -309,6 +355,7 @@
         if (s.focus !== undefined) {
           if (lastFocus !== null && s.focus !== lastFocus) {
             clearTimeout(pushTimer);
+            draftGen++;
             pad.value = "";
             sent = "";
             setStatus("tablet field changed — buffer cleared", "");

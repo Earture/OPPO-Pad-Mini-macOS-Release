@@ -1347,8 +1347,10 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
-    def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False):
-        key = _compute_cache_key(label, srcs, ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
+    def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False, extra_args: list[Path] | None = None):
+        # extra_args (e.g. a JS module the test reads by path) are content-hashed
+        # into the cache key but NOT compiled — they are appended to argv.
+        key = _compute_cache_key(label, srcs + list(extra_args or []), ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
             if cached is not None:
@@ -1370,6 +1372,8 @@ def gate_c_host_unit_test(
                 out_dir = Path(td) / "out"
                 out_dir.mkdir()
                 run_cmd.append(str(out_dir))
+            if extra_args:
+                run_cmd.extend(str(a) for a in extra_args)
             r = subprocess.run(run_cmd, capture_output=True, text=True)
             if r.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
@@ -1497,6 +1501,17 @@ def gate_c_host_unit_test(
                 "remote_proto_swift_test",
                 [swift_remote_proto, swift_remote_server, swift_remote_proto_test],
                 frameworks=["Foundation", "Network"],
+            )
+        )
+    swift_page_core = ROOT / "tools/tablet/OPDTouchControl/Resources/OPDRemoteWeb/opd_remote_core.js"
+    swift_page_js_test = ROOT / "tests/remote_page_js_test.swift"
+    if run_macos and swift_page_core.is_file() and swift_page_js_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "remote_page_js_test",
+                [swift_page_js_test],
+                frameworks=["Foundation", "JavaScriptCore"],
+                extra_args=[swift_page_core],
             )
         )
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"

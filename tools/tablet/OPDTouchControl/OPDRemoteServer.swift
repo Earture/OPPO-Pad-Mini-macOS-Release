@@ -516,6 +516,12 @@ public final class OPDRemoteServer {
             servePage(conn)
             return
         }
+        // M12: the page's core module — served byte-for-byte from the bundle
+        // (the Gate C JSC test evaluates the very same file).
+        if req.method == "GET" && (req.path == "/opd_remote_core.js" || req.path.hasPrefix("/opd_remote_core.js?")) {
+            serveCoreJS(conn)
+            return
+        }
         if req.method == "GET" && (req.path == "/status" || req.path.hasPrefix("/status?")) {
             respond(conn, 200, "application/json", statusJSON(requestedOwner: Self.ownerParam(in: req.path)))
             return
@@ -536,6 +542,18 @@ public final class OPDRemoteServer {
         }
         opdKbdPerfLog("[remote] servePage url=\(url.path) bytes=\(data.count)")
         respond(conn, 200, "text/html; charset=utf-8", data)
+    }
+
+    /// M12: serve the phone page's core module (bundle copy; respond() adds
+    /// `Cache-Control: no-store` so a re-pair always picks up the new code).
+    private func serveCoreJS(_ conn: NWConnection) {
+        guard let url = Bundle.main.url(forResource: "opd_remote_core", withExtension: "js", subdirectory: "OPDRemoteWeb"),
+              let data = try? Data(contentsOf: url) else {
+            opdKbdPerfLog("[remote] serveCoreJS: bundle module MISSING")
+            respond(conn, 500, "text/plain", Data("module missing".utf8))
+            return
+        }
+        respond(conn, 200, "text/javascript; charset=utf-8", data)
     }
 
     /// `?owner=<id>` — the page identifies itself (sessionStorage per tab) so

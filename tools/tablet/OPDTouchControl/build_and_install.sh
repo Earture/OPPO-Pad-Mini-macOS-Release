@@ -140,6 +140,7 @@ PLIST
 cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 mkdir -p "$APP/Contents/Resources/OPDRemoteWeb"
 cp "$SCRIPT_DIR/Resources/OPDRemoteWeb/index.html" "$APP/Contents/Resources/OPDRemoteWeb/index.html"
+cp "$SCRIPT_DIR/Resources/OPDRemoteWeb/opd_remote_core.js" "$APP/Contents/Resources/OPDRemoteWeb/opd_remote_core.js"
 
 # Bundle crisp 256x256 @2x PNG snapshots of all four Liquid Glass OPD suite AppIcon.icns
 # so Onboarding always renders authentic studio suite icons even before companion apps are updated.
