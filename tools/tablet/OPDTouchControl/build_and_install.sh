@@ -45,6 +45,9 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDL10n.swift" \
   "$SCRIPT_DIR/OPDSwitchCore.swift" \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
+  "$SCRIPT_DIR/OPDRemoteProto.swift" \
+  "$SCRIPT_DIR/OPDRemoteServer.swift" \
+  "$SCRIPT_DIR/OPDRemoteInjector.swift" \
   "$SCRIPT_DIR"/TouchEnhancements/*.swift \
   "$SCRIPT_DIR/OPDRotationWindowAdapter.swift" \
   "$SCRIPT_DIR/OPDLiquidGlassUI.swift" \
@@ -128,6 +131,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+mkdir -p "$APP/Contents/Resources/OPDRemoteWeb"
+cp "$SCRIPT_DIR/Resources/OPDRemoteWeb/index.html" "$APP/Contents/Resources/OPDRemoteWeb/index.html"
 
 # Bundle crisp 256x256 @2x PNG snapshots of all four Liquid Glass OPD suite AppIcon.icns
 # so Onboarding always renders authentic studio suite icons even before companion apps are updated.

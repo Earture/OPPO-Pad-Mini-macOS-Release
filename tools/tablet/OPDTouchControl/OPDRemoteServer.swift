@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// OPDRemoteServer — phone-as-keyboard HTTP listener + mDNS publish + PIN/owner.
+//
+// Design: docs/PHONE_KEYBOARD_DESIGN.md §4/§5/§6.
+// Transport: NWListener (always-on while enabled), minimal HTTP/1.1 (GET page,
+// GET /status, POST /event). No WebSocket, no TLS — same-LAN plain text with a
+// PIN, AirDrop-grade exposure. The phone initiates every connection, so the
+// tablet only *publishes* mDNS (no Local Network TCC for page loads).
+// Threading: everything runs on one serial `queue`; MainActor callers hop in
+// via Task { @MainActor in } (see TouchControlStore).
+
+import Foundation
+import Network
+import Darwin
+
+public struct OPDRemoteStatus {
+    public var connected: Bool = false
+    public var ownerName: String = ""
+    public var pageVersion: Int?
+    public var manualAccept: Bool = false
+    public var accepted: Bool = false
+}
+
+public final class OPDRemoteServer {
+    // MARK: Config (mutated from MainActor; read on the server queue)
+
+    public var enabled: Bool = false
+    public var pin: String = "1234"
+    public var port: UInt16 = 8765
+    public var manualAccept: Bool = false
+
+    // MARK: Callbacks (fired on the internal serial queue)
+
+    /// Authenticated event batch → injector (OPDRemoteProto.injectionPlans).
+    public var onEvents: (([OPDRemoteEvent]) -> Void)?
+    /// Owner session flipped on/off → keyboard-suppression flag (store).
+    public var onActiveChanged: ((Bool) -> Void)?
+    /// Owner/status changed → store republishes connected/owner name.
+    public var onStatusChanged: (() -> Void)?
+
+    public static let ownerIdleTimeout: TimeInterval = 60
+
+    private let queue = DispatchQueue(label: "com.opd.remote.server")
+    private var listener: NWListener?
+    private var mdns: NetService?
+    private var ownerID: String?
+    private var ownerName: String = ""
+    private var ownerAccepted: Bool = false
+    private var pageVersion: Int?
+    private var lastActivity: Date = .distantPast
+    private var running = false
+
+    public var status: OPDRemoteStatus {
+        queue.sync {
+            OPDRemoteStatus(connected: ownerID != nil,
+                            ownerName: ownerName,
+                            pageVersion: pageVersion,
+                            manualAccept: manualAccept,
+                            accepted: ownerAccepted)
+        }
+    }
+
+    /// Clear the owner so the next authenticated device claims the keyboard ("接管").
+    public func takeOver() {
+        queue.async {
+            guard self.ownerID != nil else { return }
+            self.ownerID = nil
+            self.ownerName = ""
+            self.ownerAccepted = false
+            self.pageVersion = nil
+            self.onEvents?([.clear])
+            self.onActiveChanged?(false)
+            self.onStatusChanged?()
+        }
+    }
+
+    // MARK: Lifecycle
+
+    public func start() {
+        queue.async { self.startLocked() }
+    }
+
+    public func stop() {
+        queue.async {
+            self.running = false
+            self.listener?.cancel()
+            self.listener = nil
+            self.mdns?.stop()
+            self.mdns = nil
+            self.releaseOwnerLocked()
+            self.onStatusChanged?()
+        }
+    }
+
+    private func startLocked() {
+        guard !running else { return }
+        running = true
+        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+            running = false
+            return
+        }
+        do {
+            listener = try NWListener(using: NWParameters.tcp, on: endpointPort)
+        } catch {
+            running = false
+            return
+        }
+        listener?.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.publishMDNSLocked()
+            case .failed, .cancelled:
+                self.running = false
+                self.listener?.cancel()
+                self.listener = nil
+                self.mdns?.stop()
+                self.mdns = nil
+                self.releaseOwnerLocked()
+                self.onStatusChanged?()
+            default:
+                break
+            }
+        }
+        listener?.newConnectionHandler = { [weak self] conn in
+            self?.queue.async { self?.handle(conn) }
+        }
+        listener?.start(queue: queue)
+        scheduleIdleWatchdog()
+    }
+
+    private func publishMDNSLocked() {
+        guard mdns == nil else { return }
+        let svc = NetService(domain: "local.",
+                             type: "_opdremote._tcp",
+                             name: "OPPO-Pad-Mini Keyboard",
+                             port: Int32(port))
+        mdns = svc
+        svc.publish()
+    }
+
+    private func releaseOwnerLocked() {
+        guard ownerID != nil else { return }
+        ownerID = nil
+        ownerName = ""
+        ownerAccepted = false
+        pageVersion = nil
+        onEvents?([.clear])
+        onActiveChanged?(false)
+    }
+
+    private func scheduleIdleWatchdog() {
+        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self, self.running else { return }
+            self.expireOwnerIfNeeded()
+            self.scheduleIdleWatchdog()
+        }
+    }
+
+    private func expireOwnerIfNeeded() {
+        guard ownerID != nil,
+              Date().timeIntervalSince(lastActivity) > Self.ownerIdleTimeout else { return }
+        releaseOwnerLocked()
+        onStatusChanged?()
+    }
+
+    // MARK: HTTP
+
+    private func handle(_ conn: NWConnection) {
+        opdKbdPerfLog("[remote] conn accepted")
+        conn.stateUpdateHandler = { state in
+            opdKbdPerfLog("[remote] conn state=\(state)")
+            if case .failed = state { conn.cancel() }
+        }
+        // Inbound connections are delivered in .setup; start() drives the state
+        // machine (.setup → .preparing → .ready). Without it the connection never
+        // becomes usable and armed receives never fire (verified on-device + probe).
+        conn.start(queue: queue)
+        receive(conn, acc: Data())
+    }
+
+    /// Accumulate bytes until a complete HTTP request is present. The phone's
+    /// fetch() keeps the connection open, so `isComplete` only fires when the
+    /// client times out — routing must trigger on request completeness instead
+    /// (head marker + full Content-Length body).
+    private func receive(_ conn: NWConnection, acc: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, isComplete, error in
+            var next = acc
+            if let data { next.append(data) }
+            let complete = Self.requestComplete(next)
+            opdKbdPerfLog("[remote] recv bytes=\(data?.count ?? 0) total=\(next.count) isComplete=\(isComplete) err=\(error.map { String(describing: $0) } ?? "nil") requestComplete=\(complete)")
+            if isComplete || error != nil || next.count >= 512 * 1024 || complete {
+                self.route(conn, next)
+            } else {
+                self.receive(conn, acc: next)
+            }
+        }
+    }
+
+    private static func requestComplete(_ buf: Data) -> Bool {
+        let marker = Data("\r\n\r\n".utf8)
+        guard let headerEnd = buf.range(of: marker) else { return false }
+        let headData = buf[buf.startIndex..<headerEnd.lowerBound]
+        guard let head = String(data: headData, encoding: .utf8) else { return true }
+        let lines = head.components(separatedBy: "\r\n")
+        var contentLength = 0
+        for line in lines.dropFirst() {
+            if line.lowercased().hasPrefix("content-length:") {
+                contentLength = Int(line.dropFirst("content-length:".count)
+                    .trimmingCharacters(in: .whitespaces)) ?? 0
+            }
+        }
+        return buf.count >= headerEnd.upperBound + contentLength
+    }
+
+    private func route(_ conn: NWConnection, _ req: Data) {
+        let marker = Data("\r\n\r\n".utf8)
+        guard let headerEnd = req.range(of: marker) else {
+            respond(conn, 400, "text/plain", Data("bad request".utf8))
+            return
+        }
+        let headData = req[req.startIndex..<headerEnd.lowerBound]
+        let bodyData = req[headerEnd.upperBound...]
+        guard let head = String(data: headData, encoding: .utf8) else {
+            respond(conn, 400, "text/plain", Data("bad request".utf8))
+            return
+        }
+        let lines = head.components(separatedBy: "\r\n")
+        let parts = (lines.first ?? "").split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard parts.count >= 2 else {
+            respond(conn, 400, "text/plain", Data("bad request".utf8))
+            return
+        }
+        let method = String(parts[0])
+        let path = String(parts[1])
+        var contentLength = 0
+        for line in lines.dropFirst() {
+            if line.lowercased().hasPrefix("content-length:") {
+                contentLength = Int(line.dropFirst("content-length:".count)
+                    .trimmingCharacters(in: .whitespaces)) ?? 0
+            }
+        }
+        let body: Data
+        if contentLength > 0 {
+            let end = min(bodyData.startIndex + contentLength, bodyData.endIndex)
+            body = bodyData.subdata(in: bodyData.startIndex..<end)
+        } else {
+            body = bodyData
+        }
+        opdKbdPerfLog("[remote] route \(method) \(path) body=\(body.count)")
+
+        if method == "GET" && (path == "/" || path.hasPrefix("/index.html")) {
+            servePage(conn)
+            return
+        }
+        if method == "GET" && path == "/status" {
+            respond(conn, 200, "application/json", statusJSON())
+            return
+        }
+        if method == "POST" && path == "/event" {
+            handleEvent(conn, body)
+            return
+        }
+        respond(conn, 404, "text/plain", Data("not found".utf8))
+    }
+
+    private func servePage(_ conn: NWConnection) {
+        guard let url = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "OPDRemoteWeb"),
+              let data = try? Data(contentsOf: url) else {
+            opdKbdPerfLog("[remote] servePage: bundle page MISSING")
+            respond(conn, 500, "text/plain", Data("page missing".utf8))
+            return
+        }
+        opdKbdPerfLog("[remote] servePage url=\(url.path) bytes=\(data.count)")
+        respond(conn, 200, "text/html; charset=utf-8", data)
+    }
+
+    private func statusJSON() -> Data {
+        let obj: [String: Any] = [
+            "protocol": OPDRemoteProto.protocolVersion,
+            "connected": ownerID != nil,
+            "owner": ownerName,
+            "pageVersion": pageVersion ?? NSNull(),
+            "manualAccept": manualAccept,
+            "accepted": ownerAccepted,
+        ]
+        return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+    }
+
+    private func handleEvent(_ conn: NWConnection, _ body: Data) {
+        guard let envelope = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+              let pin = envelope["pin"] as? String else {
+            respond(conn, 400, "application/json", errorJSON("bad_request"))
+            return
+        }
+        guard pin == self.pin else {
+            respond(conn, 401, "application/json", errorJSON("bad_pin"))
+            return
+        }
+        let owner = ((envelope["owner"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+        let name = ((envelope["name"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+        let accept = (envelope["accept"] as? Bool) == true
+
+        switch OPDRemoteProto.decode(body) {
+        case .failure:
+            respond(conn, 400, "application/json", errorJSON("bad_request"))
+        case .success(let events):
+            // Owner claim: first authenticated device owns the keyboard (single-owner, §6).
+            if ownerID == nil {
+                ownerID = owner.isEmpty ? "anon" : owner
+                ownerName = name.isEmpty ? "Phone" : name
+                ownerAccepted = !manualAccept
+                onActiveChanged?(true)
+            } else if owner != ownerID {
+                respond(conn, 409, "application/json", errorJSON("owner_taken"))
+                return
+            }
+            if accept { ownerAccepted = true }
+            lastActivity = Date()
+            if manualAccept && !ownerAccepted && !events.allSatisfy({ isHandshake($0) }) {
+                respond(conn, 403, "application/json", errorJSON("accept_required"))
+                return
+            }
+            for event in events {
+                if case .hello(let version) = event { pageVersion = version }
+            }
+            onEvents?(events)
+            onStatusChanged?()
+            respond(conn, 200, "application/json", okJSON(events.count))
+        }
+    }
+
+    private func isHandshake(_ event: OPDRemoteEvent) -> Bool {
+        switch event {
+        case .hello, .ping: return true
+        default: return false
+        }
+    }
+
+    private func errorJSON(_ code: String) -> Data {
+        return (try? JSONSerialization.data(withJSONObject: ["ok": false, "error": code])) ?? Data()
+    }
+
+    private func okJSON(_ count: Int) -> Data {
+        return (try? JSONSerialization.data(withJSONObject: ["ok": true, "events": count])) ?? Data()
+    }
+
+    private func respond(_ conn: NWConnection, _ status: Int, _ contentType: String, _ body: Data) {
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 400: reason = "Bad Request"
+        case 401: reason = "Unauthorized"
+        case 403: reason = "Forbidden"
+        case 404: reason = "Not Found"
+        case 409: reason = "Conflict"
+        default: reason = "Error"
+        }
+        var out = Data("HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n".utf8)
+        out.append(body)
+        opdKbdPerfLog("[remote] respond \(status) bytes=\(out.count)")
+        conn.send(content: out, completion: .contentProcessed { err in
+            opdKbdPerfLog("[remote] send done err=\(err.map { String(describing: $0) } ?? "nil")")
+            conn.cancel()
+        })
+    }
+
+    // MARK: LAN URL helper (settings UI fallback display)
+
+    /// Local IPv4 URLs for the phone (mDNS name is shown separately; this is the
+    /// hotspot/manual-IP fallback channel, §7).
+    public static func localURLs(port: UInt16) -> [String] {
+        var urls: [String] = []
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return urls }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            let ifa = entry.pointee
+            if let addr = ifa.ifa_addr, Int32(addr.pointee.sa_family) == AF_INET {
+                let name = String(cString: ifa.ifa_name)
+                if name.hasPrefix("en") || name.hasPrefix("bridge") {
+                    addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                        if inet_ntop(AF_INET, &sin.pointee.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                            urls.append("http://\(String(cString: buf)):\(port)/")
+                        }
+                    }
+                }
+            }
+            cursor = ifa.ifa_next
+        }
+        freeifaddrs(first)
+        return urls
+    }
+}

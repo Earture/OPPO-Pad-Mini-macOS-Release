@@ -1545,8 +1545,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                     opdKbdPerfLog("[kbd-ime] pong received")
                     self.sendIMEKeyboardState()
                 case .toggleVirtualKeyboard:
-                    if self.bridge?.hasExternalHardwareKeyboard == true {
-                        opdKbdPerfLog("[kbd-ime] toggleVirtualKeyboard ignored: external keyboard connected")
+                    if self.bridge?.hasKeyboardPeer == true {
+                        opdKbdPerfLog("[kbd-ime] toggleVirtualKeyboard ignored: keyboard peer active (external/phone)")
                         self.sendIMEKeyboardState()
                         return
                     }
@@ -1890,13 +1890,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         case "status":
             let f = panel.frame
-            opdKbdPerfLog(String(format: "[kbd-status] visible=%d trusted=%d mode=%d ctx=%d qt=%d qp=%d sound=%d warm=%d dark=%d capsule=%d auto=%d dbl=%d extkbd=%d frame=(%.0f,%.0f,%.0f,%.0f)",
+            opdKbdPerfLog(String(format: "[kbd-status] visible=%d trusted=%d mode=%d ctx=%d qt=%d qp=%d sound=%d warm=%d dark=%d capsule=%d auto=%d dbl=%d extkbd=%d peer=%d frame=(%.0f,%.0f,%.0f,%.0f)",
                                  isVisible ? 1 : 0, AXIsProcessTrusted() ? 1 : 0,
                                  presentationMode.rawValue, keyView.inputContextKind.rawValue,
                                  quickTypeEnabled ? 1 : 0, quickPathEnabled ? 1 : 0, keySoundEnabled ? 1 : 0,
                                  didWarmUp ? 1 : 0, effectiveDark ? 1 : 0, showEdgeCapsule ? 1 : 0,
                                  autoPopupEnabled ? 1 : 0, doubleTapToShowEnabled ? 1 : 0,
                                  (bridge?.hasExternalHardwareKeyboard ?? false) ? 1 : 0,
+                                 (bridge?.hasKeyboardPeer ?? false) ? 1 : 0,
                                  f.origin.x, f.origin.y, f.width, f.height))
         default:
             if cmd.hasPrefix("snap:") {

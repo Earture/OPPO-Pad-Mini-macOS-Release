@@ -491,6 +491,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     BOOL     _hasDirectRectSecondary;
     uint8_t  _directRectSecondary[opd2515_kbd::kKbdInjectReportLen];
     BOOL     _hasExternalHardwareKeyboard;
+    BOOL     _remoteKeyboardActive;
     BOOL     _suppressPrefLoop;
     opd2515_touch::GestureConfig _cfg;
 }
@@ -646,6 +647,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (uint32_t)modeSeq             { return _modeSeq; }
 - (BOOL)hidConnected            { return _hidConnected; }
 - (BOOL)hasExternalHardwareKeyboard { return _hasExternalHardwareKeyboard; }
+- (BOOL)remoteKeyboardActive { return _remoteKeyboardActive; }
+- (BOOL)hasKeyboardPeer { return _hasExternalHardwareKeyboard || _remoteKeyboardActive; }
 - (double)trackingScale         { return opd2515_touch::gainQ4ToMacosTrackingScale(opd2515_touch::encodeGainQ4(_cfg)); }
 - (double)gainMultiplier        { return (double)opd2515_touch::encodeGainQ4(_cfg) / 16.0; }
 - (double)scrollScale           { return opd2515_touch::scrollStepPxToMacosScrollScale((uint8_t)_cfg.scrollStepPx); }

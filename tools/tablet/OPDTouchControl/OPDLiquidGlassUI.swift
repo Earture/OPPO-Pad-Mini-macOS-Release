@@ -78,6 +78,49 @@ final class TouchControlStore: ObservableObject {
     @Published var modeSeq: UInt32 = 0
     @Published var hidConnected: Bool = false
     @Published var hasExternalHardwareKeyboard: Bool = false
+
+    // Phone-as-keyboard (M2) — docs/PHONE_KEYBOARD_DESIGN.md §4/§6.
+    // Single source of truth: OPDRemoteServer → remoteKeyboardActive + bridge.remoteKeyboardActive;
+    // every keyboard-visibility decision site OR-s it in via bridge.hasKeyboardPeer.
+    private static let prefRemoteEnabled = "RemoteKeyboardEnabled"
+    private static let prefRemotePin = "RemoteKeyboardPin"
+    private static let prefRemotePort = "RemoteKeyboardPort"
+    private static let prefRemoteManualAccept = "RemoteKeyboardManualAccept"
+
+    @Published var remoteEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(remoteEnabled, forKey: Self.prefRemoteEnabled)
+            remoteServer.enabled = remoteEnabled
+            if remoteEnabled { remoteServer.start() } else { remoteServer.stop() }
+        }
+    }
+    @Published var remotePin: String = "1234" {
+        didSet {
+            UserDefaults.standard.set(remotePin, forKey: Self.prefRemotePin)
+            remoteServer.pin = remotePin
+        }
+    }
+    @Published var remotePort: Int = 8765 {
+        didSet {
+            UserDefaults.standard.set(remotePort, forKey: Self.prefRemotePort)
+            remoteServer.port = UInt16(max(1, min(65535, remotePort)))
+            if remoteEnabled { remoteServer.stop(); remoteServer.start() }
+        }
+    }
+    @Published var remoteManualAccept: Bool = false {
+        didSet {
+            UserDefaults.standard.set(remoteManualAccept, forKey: Self.prefRemoteManualAccept)
+            remoteServer.manualAccept = remoteManualAccept
+        }
+    }
+    @Published var remoteKeyboardActive: Bool = false
+    @Published var remoteConnected: Bool = false
+    @Published var remoteOwnerName: String = ""
+
+    var onRemoteKeyboardActive: ((Bool) -> Void)?
+
+    let remoteServer = OPDRemoteServer()
+    lazy var remoteInjector = OPDRemoteInjector(bridge: bridge)
     let unlockStore = OPDUnlockSettingsStore()
     lazy var windowLayout = OPDWindowLayout()
 
@@ -185,12 +228,39 @@ final class TouchControlStore: ObservableObject {
                 self?.onControlAction?(action, value)
             }
         }
+        // Phone-as-keyboard (M2): wire server callbacks + load persisted prefs
+        // (remoteEnabled's didSet starts the listener when persisted on).
+        remoteServer.onEvents = { [weak self] events in
+            guard let self else { return }
+            self.remoteInjector.execute(OPDRemoteProto.injectionPlans(for: events))
+        }
+        remoteServer.onActiveChanged = { [weak self] active in
+            guard let self else { return }
+            Task { @MainActor in
+                self.remoteKeyboardActive = active
+                self.bridge.remoteKeyboardActive = active
+                self.onRemoteKeyboardActive?(active)
+            }
+        }
+        remoteServer.onStatusChanged = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in
+                let s = self.remoteServer.status
+                self.remoteConnected = s.connected
+                self.remoteOwnerName = s.ownerName
+            }
+        }
+        remotePin = UserDefaults.standard.string(forKey: Self.prefRemotePin) ?? "1234"
+        remotePort = max(1, min(65535, UserDefaults.standard.object(forKey: Self.prefRemotePort) as? Int ?? 8765))
+        remoteManualAccept = UserDefaults.standard.bool(forKey: Self.prefRemoteManualAccept)
+        remoteEnabled = UserDefaults.standard.bool(forKey: Self.prefRemoteEnabled)
         bridge.start()
         syncFromBridge()
     }
 
     func stop() {
         bridge.stop()
+        remoteServer.stop()
     }
 
     func syncFromBridge() {
@@ -855,6 +925,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                 kbd.hide(animated: true, manual: false)
             }
         }
+        store.onRemoteKeyboardActive = { [weak self] active in
+            guard let self, let kbd = self.kbdController else { return }
+            self.updateKeyboardStatusItem()
+            if active && kbd.silenceOnExternalKeyboard && kbd.isVisible {
+                kbd.hide(animated: true, manual: false)
+            }
+        }
         store.onControlAction = { [weak self] action, value in
             guard let self else { return }
             switch action {
@@ -1288,7 +1365,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateKeyboardStatusItem() {
         guard let item = keyboardStatusItem else { return }
-        let hasExt = store.bridge.hasExternalHardwareKeyboard
+        let hasExt = store.bridge.hasKeyboardPeer
         item.isVisible = !hasExt
         guard !hasExt, let btn = item.button else { return }
         let visible = kbdController?.isVisible ?? false

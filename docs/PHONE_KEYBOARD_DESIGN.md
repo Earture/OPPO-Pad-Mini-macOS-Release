@@ -1,6 +1,6 @@
 # 手机当键盘（Phone-as-Keyboard）设计稿 — 路线 B：Safari 零安装
 
-> 状态：**设计稿（待拍板）** · 2026-12-30
+> 状态：**实现中** — M1 ✅（协议 + Gate C 真源码单测）· M2 🔧（监听器/网页/注入桥接，本地构建验证）· 2026-12-30
 > 范围：OPD2515 macOS 栈 · 宿主 = `OPDTouchControl.app`（用户级 agent）
 > 手机侧：iPhone（用户已确认）；页面天然兼容 Android/iPad 浏览器，零额外代码
 > 前置研判：Apple TV Remote 机制 = 目标设备文本框获焦 → 手机系统通知 → 点开用系统键盘输入 → 文字实时出现在目标设备。本设计复刻其**结果**（手机上打字、平板上出字），形态为「手机打开一次网页即用」。
@@ -60,7 +60,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
    └─ 断连/焦点切换 → clearAllKeys + 状态归位
 ```
 
-- **键盘让位（不破坏原键盘）**：`OPDRemoteServer` 维护单一 `remoteKeyboardActive` 状态 → 挂进 `OPDLiquidGlassUI` store（`:80` 旁新增 `@Published`）→ 两处既有判定 OR 入（`OPDSettingsViews.swift:741`、`OPDLiquidGlassUI.swift:1291`）：`(hasExternalHardwareKeyboard || remoteKeyboardActive)` → 虚拟键盘静默。键盘 UI 零分支、零改动。
+- **键盘让位（不破坏原键盘）**：`OPDRemoteServer` 维护单一 `remoteKeyboardActive` 状态 → 挂进 `OPDLiquidGlassUI` store（`:80` 旁新增 `@Published`）+ bridge `remoteKeyboardActive` 属性 → **全部既有判定面 OR 入**（M2 实测修正：不止两处 —— `OPDFocusMonitor` 的 4 处 auto-popup 静默判定 `:544/:812/:1178/:1402` 也必须挂，否则焦点驱动自动弹出仍会弹）：统一读 bridge 计算属性 `hasKeyboardPeer`（= 外部硬件键盘 ∥ 手机会话）+ `store.remoteKeyboardActive`（SwiftUI 侧），覆盖 `OPDSettingsViews.swift:741`、`Onboarding/OPDOnboardingViews.swift:1430`、`OPDLiquidGlassUI.swift:1291`、`OPDKeyboardPanel.swift:1548`。键盘 UI 零分支、零改动。
 
 - 监听器只**发布** mDNS（`NetService` publish，`_opdremote._tcp`），手机发起连接 —— 发布不触发 Local Network TCC（若 macOS 弹一次授权，接受即可；页面加载由手机侧发起，平板无需 TCC）。
 - 单向流 → **HTTP POST 足够**，无 WebSocket、无长连接保活负担；`NWListener` 常驻不依赖任何连接。
@@ -140,20 +140,24 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 | `tools/tablet/OPDTouchControl/OPDRemoteServer.swift` | **新增** | NWListener + 最小 HTTP/1.1 响应 + mDNS 发布 + PIN/属主 + 状态回调 |
 | `tools/tablet/OPDTouchControl/OPDRemoteInjector.swift` | **新增** | 事件→注入计划（调 `OPDTouchBridge` + `NSPasteboard`） |
 | `tools/tablet/OPDTouchControl/Resources/OPDRemoteWeb/index.html` | **新增** | 手机页面（输入区 + Enter/方向/Cmd 键行 + PIN + 状态） |
-| `tools/tablet/OPDTouchControl/OPDSettingsViews.swift` | **修改** | 新增「手机键盘」Section（开关 + PIN + URL/IP + 状态）——模板 `:640-662` OTG Section |
-| `tools/tablet/OPDTouchControl/OPDLiquidGlassUI.swift` | **修改** | `remoteKeyboardActive` `@Published`（`:80` 旁）+ 两处静默判定 OR 入（`:741`/`:1291`） |
+| `tools/tablet/OPDTouchControl/OPDHidBridge.h` / `.mm` | **修改** | `remoteKeyboardActive` 属性 + `hasKeyboardPeer` 计算属性（让位单一面） |
+| `tools/tablet/OPDTouchControl/Keyboard/OPDFocusMonitor.swift` | **修改** | 4 处 auto-popup 静默判定 → `hasKeyboardPeer` |
+| `tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardPanel.swift` | **修改** | IME `toggleVirtualKeyboard` 忽略判定 → `hasKeyboardPeer` |
+| `tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingViews.swift` | **修改** | 弹出判定 → `hasKeyboardPeer` |
+| `tools/tablet/OPDTouchControl/OPDSettingsViews.swift` | **修改** | 新增「手机键盘」Section（开关 + PIN + 端口 + URL/IP + 状态 + 接管） |
+| `tools/tablet/OPDTouchControl/OPDLiquidGlassUI.swift` | **修改** | `remoteKeyboardActive` `@Published`（`:80` 旁）+ server 接线 + 状态栏图标判定 |
 | `tools/tablet/OPDTouchControl/OPDTouchControlWidget.swift`（可选） | **修改** | popover 状态指示「iPhone 正在输入」 |
-| `tools/tablet/OPDTouchControl/build_and_install.sh` | **修改** | swiftc 文件列表（`:43-65`）+ Resources 拷贝（`:27`） |
+| `tools/tablet/OPDTouchControl/build_and_install.sh` | **修改** | swiftc 文件列表（`:43-65`）+ Resources 拷贝 |
 | `tests/remote_proto_swift_test.swift` | **新增** | Gate C 真源码单测 |
 | `scripts/preflight_audit.py` | **修改** | `_run_swift` 接线（照 `:1439-1444`） |
 
 ## 11. 里程碑与工作量
 
-| 里程碑 | 内容 | 估计 |
+| 里程碑 | 内容 | 状态 |
 |---|---|---|
-| M1 | 协议 + Gate C 单测（Red→Green） | 0.5 会话 |
-| M2 | 监听器 + 网页 + 注入桥接（Mac 替身全链打通） | 1 会话 |
-| M3 | 设置 UI + 状态指示 + 真机验收（3 宿主 + 密码框 + 锁屏） | 0.5–1 会话 |
+| M1 | 协议 + Gate C 单测（Red→Green） | ✅ `6a96408`（7/7 suites + hygiene PASSED） |
+| M2 | 监听器 + 网页 + 注入桥接（Mac 替身全链打通） | 🔧 构建验证中（typecheck 全绿；全量 build 跑动） |
+| M3 | 设置 UI + 状态指示 + 真机验收（3 宿主 + 密码框 + 锁屏） | 待 M2 绿 |
 
 **总计 2–3 个工作会话**（传输层全新但薄；注入层全复用）。风险最高项：息屏唤醒（§7）、mDNS 兜底（已双通道对冲）。
 

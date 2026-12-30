@@ -207,6 +207,51 @@ struct OPDKeyboardSettingsView: View {
                 }
             }
 
+            Section(OPDL10n.s(en: "Phone as Keyboard (iPhone · Safari, zero install)", zh: "手机当键盘（iPhone · Safari 零安装）")) {
+                Toggle(OPDL10n.s(en: "Listen for phone keyboard on this tablet", zh: "监听手机键盘（本平板）"), isOn: $store.remoteEnabled)
+                HStack {
+                    Text(OPDL10n.s(en: "Pairing PIN", zh: "配对码 PIN"))
+                    Spacer()
+                    TextField(OPDL10n.s(en: "PIN", zh: "PIN"), text: $store.remotePin)
+                        .frame(width: 96)
+                        .multilineTextAlignment(.center)
+                }
+                HStack {
+                    Text(OPDL10n.s(en: "Port", zh: "端口"))
+                    Spacer()
+                    TextField(OPDL10n.s(en: "Port", zh: "端口"), value: $store.remotePort, format: .number)
+                        .frame(width: 96)
+                        .multilineTextAlignment(.center)
+                }
+                Toggle(OPDL10n.s(en: "Manual accept (tablet confirms each phone)", zh: "手动接受（平板逐台确认）"), isOn: $store.remoteManualAccept)
+                if store.remoteEnabled {
+                    Text(OPDL10n.s(en: "Open on the phone:", zh: "手机打开："))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("http://OPPO-Pad-Mini.local:\(store.remotePort)/")
+                        .font(.caption)
+                        .monospaced()
+                        .textSelection(.enabled)
+                    ForEach(OPDRemoteServer.localURLs(port: UInt16(min(65535, max(1, store.remotePort)))), id: \.self) { url in
+                        Text(url)
+                            .font(.caption)
+                            .monospaced()
+                            .textSelection(.enabled)
+                    }
+                    HStack {
+                        Label(store.remoteConnected ? OPDL10n.s(en: "\(store.remoteOwnerName) is typing", zh: "\(store.remoteOwnerName) 正在输入") : OPDL10n.s(en: "Waiting for a phone…", zh: "等待手机连接…"),
+                              systemImage: store.remoteConnected ? "link" : "antenna.radiowaves.left.and.right")
+                            .foregroundStyle(store.remoteConnected ? .green : .secondary)
+                        Spacer()
+                        if store.remoteConnected {
+                            Button(OPDL10n.s(en: "Take over keyboard", zh: "接管键盘")) {
+                                store.remoteServer.takeOver()
+                            }
+                        }
+                    }
+                }
+            }
+
             Section(OPDL10n.s(en: "Custom shortcut key combination (3 slots)", zh: "自定义快捷组合键（3 槽）")) {
                 ForEach(0..<min(kbd.customShortcuts.count, 3), id: \.self) { idx in
                     let slot = kbd.customShortcuts[idx]
@@ -738,7 +783,7 @@ struct OPDPowerSystemSettingsView: View {
                     onRequestKeyboard: { explicit in
                         if explicit {
                             kbd.toggle()
-                        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
+                        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.bridge.hasKeyboardPeer) {
                             kbd.show(animated: true)
                         }
                     }

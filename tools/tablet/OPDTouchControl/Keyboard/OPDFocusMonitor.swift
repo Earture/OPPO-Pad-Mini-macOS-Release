@@ -541,7 +541,7 @@ final class OPDFocusMonitor {
             onFocusedElementChanged?(.password)
             guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
             cancelSecureChecks()
-            if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) { return }
+            if kbd.silenceOnExternalKeyboard && (bridge?.hasKeyboardPeer ?? false) { return }
             guard !kbd.isVisible else { return }
             openedBySecureInput = true
             let now = CACurrentMediaTime()
@@ -809,7 +809,7 @@ final class OPDFocusMonitor {
             pendingDoubleTapUpCheck = false
             return
         }
-        if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) {
+        if kbd.silenceOnExternalKeyboard && (bridge?.hasKeyboardPeer ?? false) {
             pendingDoubleTapUpCheck = false
             opdKbdPerfLog("[kbd-focus] dbltap skip: external keyboard")
             return
@@ -1175,7 +1175,7 @@ final class OPDFocusMonitor {
         allowHide: Bool
     ) -> Bool {
         guard let kbd = keyboard, kbd.autoPopupEnabled else { return false }
-        if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) {
+        if kbd.silenceOnExternalKeyboard && (bridge?.hasKeyboardPeer ?? false) {
             cancelPendingDebounces()
             return false
         }
@@ -1399,7 +1399,7 @@ final class OPDFocusMonitor {
         tapFollowupWork?.cancel()
         tapFollowupWork = nil
         guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
-        if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) { return }
+        if kbd.silenceOnExternalKeyboard && (bridge?.hasKeyboardPeer ?? false) { return }
         if kbd.isVisible { return }
         lastAutoShowTime = CACurrentMediaTime()
         kbd.show(animated: true, perfContext: perfContext)
