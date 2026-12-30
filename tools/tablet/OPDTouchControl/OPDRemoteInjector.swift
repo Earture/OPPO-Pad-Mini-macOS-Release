@@ -52,20 +52,44 @@ public func execute(_ plans: [OPDRemoteInjectionPlan]) {
     }
 
     private func run(_ plans: [OPDRemoteInjectionPlan]) {
+        // M14 (audit item 6): remote typing must not clobber the tablet's
+        // clipboard. Snapshot it once per batch; after the last text write,
+        // restore it only when nobody wrote the pasteboard in between
+        // (changeCount guard — a newer user copy wins).
+        let pb = NSPasteboard.general
+        let snapshot = OPDClipboardPolicy.snapshot(
+            types: (pb.types ?? []).map(\.rawValue),
+            dataFor: { t in pb.data(forType: NSPasteboard.PasteboardType(t)) })
+        var ourWriteCount = 0
         for plan in plans {
             switch plan {
-            case .typeText(let text): typeText(text)
+            case .typeText(let text): ourWriteCount = typeText(text)
             case .keyPress(let mods, let usage): tap(mods: mods, usage: usage)
             case .clearAll: _ = bridge.clearAllKeys()
             }
         }
+        if OPDClipboardPolicy.shouldRestore(ourWriteCount: ourWriteCount, afterCount: pb.changeCount) {
+            restore(snapshot, into: pb)
+        }
     }
 
-    private func typeText(_ text: String) {
+    /// M14: returns the pasteboard changeCount right after the typed-text write
+    /// (0 = write failed); the batch-level restore guards on it.
+    private func typeText(_ text: String) -> Int {
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(text, forType: .string)
+        guard pb.setString(text, forType: .string) else { return 0 }
         tap(mods: 0x08, usage: 0x19) // Cmd+V
+        return pb.changeCount
+    }
+
+    /// M14: put the captured clipboard back (empty snapshot = clear, restoring
+    /// the original empty state after typing into an empty clipboard).
+    private func restore(_ snapshot: OPDClipboardSnapshot, into pb: NSPasteboard) {
+        pb.clearContents()
+        for (typeName, data) in snapshot.entries {
+            pb.setData(data, forType: NSPasteboard.PasteboardType(typeName))
+        }
     }
 
     private func tap(mods: UInt8, usage: UInt8) {

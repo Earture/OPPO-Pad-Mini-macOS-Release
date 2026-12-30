@@ -3,9 +3,12 @@
 //
 // Design: docs/PHONE_KEYBOARD_DESIGN.md §4/§5/§6.
 // Transport: NWListener (always-on while enabled), minimal HTTP/1.1 (GET page,
-// GET /status, POST /event). No WebSocket, no TLS — same-LAN plain text with a
-// PIN, AirDrop-grade exposure. The phone initiates every connection, so the
-// tablet only *publishes* mDNS (no Local Network TCC for page loads).
+// GET /status, POST /event). No WebSocket, no TLS — plain text on the trusted
+// same-LAN, gated by a one-time PIN and a single owner session: the exposure is
+// comparable to typing an AirDrop pairing code, but the transport itself is
+// NOT encrypted (do not reuse it off-LAN). The phone initiates every
+// connection, so the tablet only *publishes* mDNS (no Local Network TCC for
+// page loads).
 // Threading: everything runs on one serial `queue`; MainActor callers hop in
 // via Task { @MainActor in } (see TouchControlStore).
 

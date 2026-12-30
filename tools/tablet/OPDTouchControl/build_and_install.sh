@@ -48,6 +48,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDRemoteProto.swift" \
   "$SCRIPT_DIR/OPDRemoteServer.swift" \
   "$SCRIPT_DIR/OPDRemoteInjector.swift" \
+  "$SCRIPT_DIR/OPDRemoteClipboard.swift" \
   "$SCRIPT_DIR"/TouchEnhancements/*.swift \
   "$SCRIPT_DIR/OPDRotationWindowAdapter.swift" \
   "$SCRIPT_DIR/OPDLiquidGlassUI.swift" \

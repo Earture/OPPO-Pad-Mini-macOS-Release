@@ -1514,6 +1514,15 @@ def gate_c_host_unit_test(
                 extra_args=[swift_page_core],
             )
         )
+    swift_remote_clipboard = ROOT / "tools/tablet/OPDTouchControl/OPDRemoteClipboard.swift"
+    swift_clipboard_test = ROOT / "tests/remote_clipboard_swift_test.swift"
+    if run_macos and swift_remote_clipboard.is_file() and swift_clipboard_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "remote_clipboard_swift_test",
+                [swift_remote_clipboard, swift_clipboard_test],
+            )
+        )
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
     swift_test = ROOT / "tests/kbd_engine_swift_test.swift"
     if run_macos and swift_l10n.is_file() and swift_engine.is_file() and swift_test.is_file():
