@@ -39,4 +39,15 @@ enum OPDClipboardPolicy {
     static func shouldRestore(ourWriteCount: Int, afterCount: Int) -> Bool {
         return ourWriteCount > 0 && afterCount == ourWriteCount
     }
+
+    /// M16 (live acceptance, M14 known-limitation): the Cmd+V tap is consumed
+    /// ASYNCHRONOUSLY by the target app. TextEdit consumed in ~5-20 ms; the
+    /// Terminal shell jittered across the old 80 ms boundary (one batch pasted
+    /// before the restore, the next after it — the shell ended up pasting the
+    /// restored snapshot instead of the typed text, live: `secret-typedecho:
+    /// command not found` + a 0-byte redirect file). 250 ms covers the observed
+    /// window with margin; it is paid inside `typeText` right after the Cmd+V
+    /// tap, so the next key tap, the next chunk's overwrite, and the end-of-batch
+    /// restore all wait for the paste to land. Key-only batches skip it.
+    static let pasteSettleDelay: TimeInterval = 0.25
 }

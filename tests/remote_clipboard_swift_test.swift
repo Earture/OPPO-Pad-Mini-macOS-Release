@@ -31,6 +31,16 @@ private func testShouldRestore() {
           "chunked text chain (two writes 11→13): restore after the LAST write")
 }
 
+private func testPasteSettleDelay() {
+    // M16 (live acceptance): the Cmd+V tap is consumed asynchronously by the
+    // target app (TextEdit ~5-20 ms; Terminal shell jittered past 80 ms), so the
+    // settle must cover the window — bounds lock the contract.
+    check(OPDClipboardPolicy.pasteSettleDelay > 0,
+          "text batches pay a settle delay before the next write/key/restore (Cmd+V consumed async)")
+    check(OPDClipboardPolicy.pasteSettleDelay <= 0.5,
+          "settle stays well under the typing-response budget (serial queue stays fluid)")
+}
+
 private func testSnapshotCapture() {
     let store: [String: Data] = [
         "public.utf8-plain-text": Data("hello".utf8),
@@ -59,11 +69,12 @@ private func testSnapshotCapture() {
 struct RemoteClipboardSwiftTest {
     static func main() {
         testShouldRestore()
+        testPasteSettleDelay()
         testSnapshotCapture()
         if failures > 0 {
             fputs("remote_clipboard_swift_test: \(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_clipboard_swift_test (clipboard save/restore policy — changeCount guard + ordered snapshot, M14 GREEN)")
+        print("PASS: remote_clipboard_swift_test (clipboard save/restore policy — changeCount guard + ordered snapshot + paste settle delay, M14/M16 GREEN)")
     }
 }

@@ -69,17 +69,23 @@ public func execute(_ plans: [OPDRemoteInjectionPlan]) {
             }
         }
         if OPDClipboardPolicy.shouldRestore(ourWriteCount: ourWriteCount, afterCount: pb.changeCount) {
+            // M16: the paste already settled inside typeText (see
+            // OPDClipboardPolicy.pasteSettleDelay) — restore straight away.
             restore(snapshot, into: pb)
         }
     }
 
     /// M14: returns the pasteboard changeCount right after the typed-text write
-    /// (0 = write failed); the batch-level restore guards on it.
+    /// (0 = write failed); the batch-level restore guards on it. The Cmd+V tap is
+    /// consumed asynchronously by the target app — settle here (inside typeText)
+    /// so the next key tap, the next chunk's overwrite, and the end-of-batch
+    /// restore all wait for the paste to land (M16 live acceptance).
     private func typeText(_ text: String) -> Int {
         let pb = NSPasteboard.general
         pb.clearContents()
         guard pb.setString(text, forType: .string) else { return 0 }
         tap(mods: 0x08, usage: 0x19) // Cmd+V
+        Thread.sleep(forTimeInterval: OPDClipboardPolicy.pasteSettleDelay)
         return pb.changeCount
     }
 
