@@ -454,8 +454,18 @@ public final class OPDRemoteServer {
 
     // MARK: LAN URL helper (settings UI fallback display)
 
+    /// Phone-reachable URL for one interface address — `nil` when the address is
+    /// not reachable from a phone on the LAN: link-local 169.254/16 (RFC 3927) is
+    /// the USB-C Mac-direct link, not routable from the Wi-Fi segment (§7). Pure
+    /// seam: the host test compiles this same production source (Red→Green vector).
+    public static func phoneURL(ip: String, port: UInt16) -> String? {
+        guard !ip.hasPrefix("169.254.") else { return nil }
+        return "http://\(ip):\(port)/"
+    }
+
     /// Local IPv4 URLs for the phone (mDNS name is shown separately; this is the
-    /// hotspot/manual-IP fallback channel, §7).
+    /// hotspot/manual-IP fallback channel, §7). Link-local addresses are filtered
+    /// out via `phoneURL` — the phone cannot reach the USB-C Mac link.
     public static func localURLs(port: UInt16) -> [String] {
         var urls: [String] = []
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
@@ -469,7 +479,9 @@ public final class OPDRemoteServer {
                     addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
                         var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
                         if inet_ntop(AF_INET, &sin.pointee.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
-                            urls.append("http://\(String(cString: buf)):\(port)/")
+                            if let url = Self.phoneURL(ip: String(cString: buf), port: port) {
+                                urls.append(url)
+                            }
                         }
                     }
                 }

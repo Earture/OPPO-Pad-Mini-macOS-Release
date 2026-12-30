@@ -1447,13 +1447,15 @@ def gate_c_host_unit_test(
             )
         )
     swift_remote_proto = ROOT / "tools/tablet/OPDTouchControl/OPDRemoteProto.swift"
+    swift_remote_server = ROOT / "tools/tablet/OPDTouchControl/OPDRemoteServer.swift"
     swift_remote_proto_test = ROOT / "tests/remote_proto_swift_test.swift"
-    if run_macos and swift_remote_proto.is_file() and swift_remote_proto_test.is_file():
+    if (run_macos and swift_remote_proto.is_file() and swift_remote_server.is_file()
+            and swift_remote_proto_test.is_file()):
         jobs.append(
             lambda: _run_swift(
                 "remote_proto_swift_test",
-                [swift_remote_proto, swift_remote_proto_test],
-                frameworks=["Foundation"],
+                [swift_remote_proto, swift_remote_server, swift_remote_proto_test],
+                frameworks=["Foundation", "Network"],
             )
         )
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"

@@ -142,6 +142,11 @@ private func testLocalToggle() {
             == .failure(.badEnvelope), "local with non-bool active fails closed")
 }
 
+// MARK: - Host stub for the server perf log
+// (OPDRemoteServer.swift calls opdKbdPerfLog, defined on-device in
+// OPDKeyboardPanel.swift; the host test compiles the server source without it.)
+func opdKbdPerfLog(_ msg: String) {}
+
 // MARK: - Settings port field formatting (spec vector)
 
 private func testPortFormatting() {
@@ -151,6 +156,21 @@ private func testPortFormatting() {
     // exactly as typed.
     check(IntegerFormatStyle<Int>.number.grouping(.never).format(8765) == "8765",
           "grouping(.never) renders the port without thousands separators")
+}
+
+// MARK: - Phone URL reachability (link-local exclusion, RFC 3927)
+
+private func testPhoneURLReachability() {
+    // The settings "open on the phone" list showed the USB-C link-local address
+    // (169.254.51.10) as a phone URL — a phone on the Wi-Fi segment cannot route
+    // to 169.254/16 (RFC 3927 link-local). It must be excluded; LAN and hotspot
+    // addresses render verbatim.
+    check(OPDRemoteServer.phoneURL(ip: "169.254.51.10", port: 8765) == nil,
+          "link-local (USB-C Mac link) is not phone-reachable")
+    check(OPDRemoteServer.phoneURL(ip: "192.168.1.242", port: 8765) == "http://192.168.1.242:8765/",
+          "LAN IPv4 renders as the phone URL verbatim")
+    check(OPDRemoteServer.phoneURL(ip: "172.20.10.2", port: 8765) == "http://172.20.10.2:8765/",
+          "hotspot private range stays listed")
 }
 
 // MARK: - Injection plans
@@ -181,12 +201,13 @@ struct RemoteProtoSwiftTestMain {
         testDecodeBatch()
         testLocalToggle()
         testPortFormatting()
+        testPhoneURLReachability()
         testInjectionPlans()
 
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (9/9 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + injection plans GREEN)")
+        print("PASS: remote_proto_swift_test (10/10 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + phone URL reachability + injection plans GREEN)")
     }
 }
