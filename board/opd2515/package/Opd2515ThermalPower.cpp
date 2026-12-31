@@ -2675,6 +2675,7 @@ extern "C" void opd2515_wifi_tune_follow(uint32_t on);   // Opd2515Wifi.cpp
 extern "C" void opd2515_camera_set_irq(uint32_t on);
 extern "C" void opd2515_camera_set_auto(uint32_t on);
 extern "C" void opd2515_camera_set_hz(uint32_t hz);
+extern "C" void opd2515_audio_tune_rest(uint32_t on);   // Opd2515Rproc.cpp
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE), false); }
@@ -2741,6 +2742,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "screen.aodto", 1u,  1439u,  nullptr,       opd2515_aod_to },    // to this one, both the same = all day
     { "screen.aodsleep", 1u, 1u,   nullptr,       opd2515_aod_in_sleep },   // and it goes on while the tablet sleeps
     { "wifi.follow", 1u,   1u,     nullptr,       opd2515_wifi_tune_follow },   // 1 = along with the access point to another channel, 0 (default) = off
+    { "sound.rest", 1u,    1u,     nullptr,       opd2515_audio_tune_rest },   // 1 = the sound chain is off while nobody plays or records, 0 (default) = always on
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {
