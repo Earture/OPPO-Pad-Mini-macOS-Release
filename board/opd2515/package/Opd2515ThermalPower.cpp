@@ -35,6 +35,9 @@
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
+extern "C" void opd2515_power_report_set(uint32_t on);   // Opd2515PowerReport.cpp
+extern "C" void opd2515_power_report_cpu_look(uint64_t now, const uint64_t idle[8]);
+extern "C" void opd2515_power_report_cpu_clock(uint32_t cluster, uint32_t index);
 
 typedef struct processor *processor_t;
 #define OPD_PROCESSOR_NULL ((processor_t)0)
@@ -516,6 +519,7 @@ static bool scmiFastSet(uint32_t d, uint32_t idx) {
     __asm__ volatile("dsb sy" ::: "memory");
     ds.curLevel = lvlVal;
     ds.curKhz   = ds.levels[idx].khz;
+    opd2515_power_report_cpu_clock(d, idx);
     return true;
 }
 
@@ -1105,6 +1109,7 @@ static void govTickOnce() {
     }
     __atomic_store_n(&gGov.lastBusyPm[0], busiest[0], __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.lastBusyPm[1], busiest[1], __ATOMIC_RELEASE);
+    opd2515_power_report_cpu_look(nowAbs, gGov.lastIdle);
 
     // 2. Read TSENS-v2 (49 sensors) every 12 ms
     tsensReadAll();
@@ -2743,6 +2748,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "screen.aodsleep", 1u, 1u,   nullptr,       opd2515_aod_in_sleep },   // and it goes on while the tablet sleeps
     { "wifi.follow", 1u,   1u,     nullptr,       opd2515_wifi_tune_follow },   // 1 = along with the access point to another channel, 0 (default) = off
     { "sound.rest", 1u,    1u,     nullptr,       opd2515_audio_tune_rest },   // 1 = the sound chain is off while nobody plays or records, 0 (default) = always on
+    { "power.macos", 1u,   1u,     nullptr,       opd2515_power_report_set },   // 1 (default) = powermetrics can read the clocks, 0 = not (Opd2515PowerReport.cpp)
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {
@@ -2792,6 +2798,19 @@ extern "C" int opd2515_ddr_set_auto(uint32_t on) {
     __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
     (void)ensureGovThreadStarted();
     return 0;
+}
+
+// The clocks of a cluster, slowest first, and which of them was asked for last (`most` = not known). 0 = none known yet; asks nobody.
+extern "C" uint32_t opd2515_cpu_clocks(uint32_t cluster, uint32_t *khz, uint32_t most, uint32_t *present) {
+    *present = most;
+    if (cluster >= kScmiMaxDomains || !gScmi.ok) return 0u;
+    const ScmiDomainState &ds = gScmi.dom[cluster];
+    const uint32_t n = ds.numLevels < most ? ds.numLevels : most;
+    for (uint32_t i = 0; i < n; ++i) {
+        khz[i] = ds.levels[i].khz;
+        if (ds.levels[i].level == ds.curLevel) *present = i;
+    }
+    return n;
 }
 
 extern "C" int32_t opd2515_thermal_get_gpu_deci(void) {
