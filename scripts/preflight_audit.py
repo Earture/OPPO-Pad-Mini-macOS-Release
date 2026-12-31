@@ -2054,6 +2054,12 @@ def gate_c_host_unit_test(
             "tools/tablet/OPDTouchControl/build_and_install.sh",
             "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
         ]),
+        ("test_opd_keyboard_fn_esc", "tests/test_opd_keyboard_fn_esc.py", [
+            "tools/tablet/opd-keyboard-fn-esc/install.sh",
+            "tools/tablet/opd-keyboard-fn-esc/opd-keyboard-fn-esc.sh",
+            "tools/tablet/opd-keyboard-fn-esc/org.unixnu.opd-keyboard-fn-esc.plist",
+            "tools/tablet/opd-keyboard-fn-esc/README.md",
+        ]),
         ("test_sensor_listener_waits", "tests/test_sensor_listener_waits.py", ["board/opd2515/package/Opd2515Sensors.cpp"]),
         ("test_opd_early", "tests/test_opd_early.py", [
             "tools/tablet/opd-early/opd-early.sh",
