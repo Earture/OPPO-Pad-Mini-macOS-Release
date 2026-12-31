@@ -434,6 +434,34 @@ struct RemotePageJsTestMain {
         rep.evaluateScript("reply('/event', {ok:true,events:1})")
         expectTrue(rep, "JSON.stringify(wireEvents()[2]) === JSON.stringify([{type:'text',text:'cc'}])",
                    "M21: re-pair after an idle takeover resets the mirror (fresh-session append)")
+
+        // M21 (Issue 2, third route — both phones backgrounded): A's page is
+        // displaced silently (no 409/hello seen while backgrounded); it resumes
+        // and re-claims via ping (server `.claim` → 200), the poll flips
+        // displaced back to false — the acked mirror is still stale (B typed in
+        // between) and must be dropped before the next deletion.
+        let bg = page()
+        bg.evaluateScript("input('aa'); runTimer(200)")
+        bg.evaluateScript("reply('/event', {ok:true,events:1})")           // sent="aa"
+        bg.evaluateScript("runTimer(1000)")                                // re-arm poll
+        bg.evaluateScript("reply('/status', {focus:'A', connected:true, you:'other', accepted:true, held:false})")
+        bg.evaluateScript("runTimer(1000)")                               // re-arm poll
+        bg.evaluateScript("reply('/status', {focus:'A', connected:true, you:'owner', accepted:true, held:false})")
+        bg.evaluateScript("input('cc'); runTimer(200)")
+        bg.evaluateScript("reply('/event', {ok:true,events:1})")
+        expectTrue(bg, "JSON.stringify(wireEvents()[1]) === JSON.stringify([{type:'text',text:'cc'}])",
+                   "M21: backgrounded-takeover re-claim flip drops the stale mirror")
+
+        // M21 (Issue 2, coverage): re-pair after a rejected token starts a
+        // fresh buffer — an un-acked pad buffer is dropped with the mirror
+        // (the document may have been edited while unpaired).
+        let unacked = page()
+        unacked.evaluateScript("input('xx'); runTimer(200)")
+        unacked.evaluateScript("reply('/event', {error:'bad_token'}, 401)")
+        unacked.evaluateScript("elements.token.value = 'ABCD23'; elements.tokenBtn.fire('click')")
+        unacked.evaluateScript("reply('/event', {ok:true,events:1})")
+        expectTrue(unacked, "elements.pad.value === ''",
+                   "M21: re-pair after a rejected token starts a fresh buffer")
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)

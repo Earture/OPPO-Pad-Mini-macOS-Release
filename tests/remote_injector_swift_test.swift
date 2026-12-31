@@ -78,6 +78,19 @@ func opdKbdPerfLog(_ message: String) {}
         injector.drain()
         check(pasted == ["QW", "ZZMARK"],
               "⌘V after typed text pastes the typed text first, then the user's clipboard (no double paste)")
+
+        // M21 (Issue 1, coverage): the full interaction chain — early restore
+        // before an in-batch key, re-snapshot of the restored clipboard before
+        // the NEXT text plan, end-of-batch restore, and restore before a
+        // clearAll. Pre-fix this batch pasted ["QW","QW","EE"] (double paste).
+        pb.clearContents(); pb.setString("ZZMARK", forType: .string)
+        pasted = []
+        injector.execute([.typeText("QW"), .keyPress(mods: 0x08, usage: 0x19), .typeText("EE"), .clearAll])
+        injector.drain()
+        check(pasted == ["QW", "ZZMARK", "EE"],
+              "typed text, then the user's clipboard for the in-batch ⌘V, then the next text — all in order")
+        check(pb.data(forType: .string) == Data("ZZMARK".utf8),
+              "the user's clipboard survives the whole mixed batch")
         let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
         let base = bridge.taps
         bridge.onKey = {
@@ -111,6 +124,6 @@ func opdKbdPerfLog(_ message: String) {}
         resume.signal(); planQueue.drain()
         check(executed == [key, .clearAll, newKey], "release cancels stale plans and preserves new-owner FIFO")
         if failures != 0 { exit(1) }
-        print("PASS: remote_injector_swift_test (production admission + intervening clipboard copy)")
+        print("PASS: remote_injector_swift_test (production admission + intervening clipboard copy + M21 same-batch ⌘V ordering: typed-then-user-clipboard, full mixed-batch chain)")
     }
 }

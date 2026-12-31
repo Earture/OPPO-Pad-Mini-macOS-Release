@@ -376,8 +376,16 @@
         connected = !!s.connected;
         manualAccept = !!s.manualAccept;
         accepted = !!s.accepted;
+        var prevYou = you;
         you = s.you || "none";
         displaced = you === "other";
+        // M21 (Issue 2, third route — both phones backgrounded): this page was
+        // NOT the owner and the server now says it IS (a displaced re-claim, or
+        // an idle-expiry claim after the other phone released). Another phone
+        // may have typed while this page was out of the loop, so the acked
+        // mirror is stale: drop it before any later deletion computes against
+        // it (the 409/hello paths above cover the seen-displacement routes).
+        if (prevYou !== "owner" && you === "owner") clearDraft();
         document.getElementById("tabletCap").textContent = s.tablet ? "tablet · " + s.tablet : "";
         if (!modePending && s.local !== undefined) {
           localMode = !!s.local;
