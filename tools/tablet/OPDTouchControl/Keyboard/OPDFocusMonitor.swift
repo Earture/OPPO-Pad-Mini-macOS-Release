@@ -132,6 +132,18 @@ final class OPDFocusMonitor {
     // doesn't fight the user until focus changes) lives in focusTracker above.
     private var isStarted: Bool = false
 
+    /// M20 (maintainer review, P1): the phone listener is the second reason to
+    /// keep the RESIDENT cross-process observation mounted (the M7 focus token
+    /// lives off it). The store is the source of truth; the app delegate injects
+    /// it. No provider (host fixtures / pre-wiring) → observe as before, so the
+    /// gate never changes display behaviour on its own.
+    var remoteEnabledProvider: (() -> Bool)?
+    private var shouldObserve: Bool {
+        OPDFocusObservePolicy.shouldObserve(
+            autoPopupEnabled: keyboard?.autoPopupEnabled ?? false,
+            remoteKeyboardEnabled: remoteEnabledProvider?() ?? true)
+    }
+
     // Zero-TCC Secure Event Input rising-edge detector (catches SecurityAgent password
     // sheets & NSSecureTextField dialogs automatically even without Accessibility!).
     private var wasSecureInputActive: Bool = false
@@ -598,7 +610,12 @@ final class OPDFocusMonitor {
         guard isStarted else { return }
         // M17: the auto-popup setting gates DISPLAY only (every show/hide site
         // self-gates); keep the observer and front-app evaluation mounted so the
-        // M7 focus token keeps moving with the setting off.
+        // M7 focus token keeps moving with the setting off. M20: with BOTH
+        // settings off the resident observation is unmounted instead.
+        guard shouldObserve else {
+            detachObserver()
+            return
+        }
         if let front = NSWorkspace.shared.frontmostApplication {
             handleFrontAppChanged(pid: front.processIdentifier)
         }
@@ -609,6 +626,13 @@ final class OPDFocusMonitor {
         if pid == 0 || pid == myPID { return }
 
         guard let kbd = keyboard else {
+            detachObserver()
+            return
+        }
+        // M20 (maintainer review, P1): with both settings off the resident
+        // observation is unmounted — no per-app-switch AX cost; every
+        // user-intent path (tap / double-tap / secure) stays event-driven.
+        guard shouldObserve else {
             detachObserver()
             return
         }
@@ -640,6 +664,10 @@ final class OPDFocusMonitor {
 
     private func attachObserver(to pid: pid_t) {
         detachObserver()
+        // M20 (maintainer review, P1): the AXObserver IS the resident
+        // cross-process observation — same policy gate as the front-app
+        // evaluation (covers the event-driven reevaluateAfterExternalTap call site).
+        guard shouldObserve else { return }
         activePID = pid
         var obs: AXObserver?
         let refcon = Unmanaged.passUnretained(self).toOpaque()
@@ -680,7 +708,7 @@ final class OPDFocusMonitor {
     }
 
     private func handleAXNotification(name: String, element: AXUIElement) {
-        guard let kbd = keyboard, AXIsProcessTrusted() else { return }
+        guard keyboard != nil, AXIsProcessTrusted() else { return }
         let t0 = CACurrentMediaTime()
         if name == (kAXFocusedUIElementChangedNotification as String) {
             // If a non-activating overlay (e.g. Spotlight) currently owns keyboard focus,
@@ -1092,7 +1120,7 @@ final class OPDFocusMonitor {
     }
 
     private func reevaluateAfterExternalTap(at loc: NSPoint? = nil) {
-        guard let kbd = keyboard, AXIsProcessTrusted() else { return }
+        guard keyboard != nil, AXIsProcessTrusted() else { return }
         evaluateSystemFocusedElementAsync(trigger: "mouseUp", allowHide: true, scheduleFollowupIfMiss: true, clickLoc: loc)
         if let front = NSWorkspace.shared.frontmostApplication {
             let pid = front.processIdentifier

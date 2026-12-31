@@ -84,40 +84,60 @@ final class TouchControlStore: ObservableObject {
     // every keyboard-visibility decision site OR-s it in via bridge.hasKeyboardPeer.
     private static let prefRemoteEnabled = "RemoteKeyboardEnabled"
     private static let prefRemotePin = "RemoteKeyboardPin"
+    private static let prefRemoteToken = "RemoteKeyboardToken"
     private static let prefRemotePort = "RemoteKeyboardPort"
     private static let prefRemoteManualAccept = "RemoteKeyboardManualAccept"
 
     @Published var remoteEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(remoteEnabled, forKey: Self.prefRemoteEnabled)
-            // M11 (audit item 1): first enable with no stored PIN → generate a
-            // random 4-digit code once (remotePin's didSet persists it), so the
-            // shipped default "1234" is never the live secret.
-            if remoteEnabled && UserDefaults.standard.string(forKey: Self.prefRemotePin) == nil {
-                remotePin = String(format: "%04d", Int.random(in: 0...9999))
+            // M20 (maintainer review, P0): first enable with no stored token →
+            // generate a high-entropy random token once (remoteToken's didSet
+            // persists it), so the shipped default is never the live secret.
+            // (loadOrMigrateRemoteToken normally seeds the key at launch; this
+            // branch stays the safety net.)
+            if remoteEnabled && UserDefaults.standard.string(forKey: Self.prefRemoteToken) == nil {
+                remoteToken = OPDRemoteProto.randomToken()
             }
+            // M20 (maintainer review, P1): the phone listener toggle is a second
+            // reason to keep the resident focus observation mounted — notify the
+            // delegate so the monitor's observe gate re-evaluates.
+            onRemoteSettingChanged?()
             remoteServer.enabled = remoteEnabled
             if remoteEnabled { remoteServer.start() } else { remoteServer.stop() }
         }
     }
-    @Published var remotePin: String = "1234" {
+    @Published var remoteToken: String = "" {
         didSet {
-            // M11 (audit item 1): invalid PINs revert to the last valid one (the
-            // server would reject every request anyway); the initial prefs load
-            // suppresses persistence so loading never rewrites the stored value.
-            guard OPDRemoteProto.validatePin(remotePin) else {
-                remotePin = remoteLastValidPin
+            // M20 (maintainer review, P0): invalid tokens revert to the last valid
+            // one (the server would reject every request anyway) — recursion
+            // guard: the revert assignment re-enters didSet with the valid value,
+            // which passes validation and stops; the initial prefs load suppresses
+            // persistence so loading never rewrites the stored value.
+            guard OPDRemoteProto.validateToken(remoteToken) else {
+                if OPDRemoteProto.validateToken(remoteLastValidToken), remoteLastValidToken != remoteToken {
+                    remoteToken = remoteLastValidToken
+                }
                 return
             }
-            remoteLastValidPin = remotePin
-            if !suppressRemotePinPersist {
-                UserDefaults.standard.set(remotePin, forKey: Self.prefRemotePin)
+            // M20 (cold-review follow-up, D6): normalize before persist/assign —
+            // the server compares exactly and the page sends upper case; a
+            // lower-case token committed here must not dead-end every request
+            // (401 → escalating backoff). Re-entry converges in two levels:
+            // the normalized value passes validation and differs from nothing.
+            let normalized = remoteToken.uppercased()
+            if normalized != remoteToken {
+                remoteToken = normalized
             }
-            remoteServer.pin = remotePin
+            remoteLastValidToken = normalized
+            if !suppressRemoteTokenPersist {
+                UserDefaults.standard.set(normalized, forKey: Self.prefRemoteToken)
+            }
+            remoteServer.token = normalized
         }
     }
-    private var remoteLastValidPin = "1234"
-    private var suppressRemotePinPersist = false
+    private var remoteLastValidToken = OPDRemoteProto.randomToken()
+    private var suppressRemoteTokenPersist = false
     @Published var remotePort: Int = 8765 {
         didSet {
             UserDefaults.standard.set(remotePort, forKey: Self.prefRemotePort)
@@ -143,6 +163,32 @@ final class TouchControlStore: ObservableObject {
     @Published var remoteListenerFailure: String?
 
     var onRemoteKeyboardActive: ((Bool) -> Void)?
+
+    /// M20 (maintainer review, P1): the phone listener toggle changed → the
+    /// focus monitor's observe gate may need to mount/unmount the resident
+    /// observer. The app delegate wires this to focus.refreshSettingAndTrust().
+    var onRemoteSettingChanged: (() -> Void)?
+
+    /// M20 (maintainer review, P0): load the pairing token — a stored valid
+    /// token wins; a legacy 4-digit PIN (10^4, brute-forceable) is migrated by
+    /// regenerating and dropping the old key; nothing stored → a fresh random
+    /// token (persisted here so the live secret is never the shipped default).
+    private static func loadOrMigrateRemoteToken() -> String {
+        if let stored = UserDefaults.standard.string(forKey: prefRemoteToken),
+           OPDRemoteProto.validateToken(stored) {
+            let normalized = stored.uppercased()
+            if normalized != stored {
+                // M20 (cold-review follow-up, D6): self-heal a legacy lower-case
+                // stored value once at launch (the server compares exactly).
+                UserDefaults.standard.set(normalized, forKey: prefRemoteToken)
+            }
+            return normalized
+        }
+        UserDefaults.standard.removeObject(forKey: prefRemotePin)
+        let token = OPDRemoteProto.randomToken()
+        UserDefaults.standard.set(token, forKey: prefRemoteToken)
+        return token
+    }
 
     let remoteServer = OPDRemoteServer()
 
@@ -307,14 +353,15 @@ final class TouchControlStore: ObservableObject {
             Task { @MainActor in self?.bumpRemoteFocusToken() }
         }
         bumpRemoteFocusToken()
-        // M11: the initial load must not rewrite persisted prefs — remotePin's
+        // M20: the initial load must not rewrite persisted prefs — remoteToken's
         // didSet would re-store the loaded value (suppressed here); the flag is
-        // re-armed BEFORE remoteEnabled so a first-enable random PIN persists.
-        suppressRemotePinPersist = true
-        remotePin = UserDefaults.standard.string(forKey: Self.prefRemotePin) ?? "1234"
+        // re-armed BEFORE remoteEnabled so a first-enable random token persists.
+        // A legacy 4-digit PIN is migrated by regenerating (loadOrMigrateRemoteToken).
+        suppressRemoteTokenPersist = true
+        remoteToken = Self.loadOrMigrateRemoteToken()
         remotePort = max(1, min(65535, UserDefaults.standard.object(forKey: Self.prefRemotePort) as? Int ?? 8765))
         remoteManualAccept = UserDefaults.standard.bool(forKey: Self.prefRemoteManualAccept)
-        suppressRemotePinPersist = false
+        suppressRemoteTokenPersist = false
         remoteEnabled = UserDefaults.standard.bool(forKey: Self.prefRemoteEnabled)
         bridge.start()
         syncFromBridge()
@@ -838,6 +885,11 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         kbd.onManualDismiss = { [weak focus] in focus?.noteManualDismiss() }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
+        // M20 (maintainer review, P1): the phone listener is the second reason to
+        // keep the resident observation mounted (M7 focus token) — the store is
+        // the source of truth, and its toggle re-evaluates the monitor's gate.
+        focus.remoteEnabledProvider = { [weak self] in self?.store.remoteEnabled ?? true }
+        store.onRemoteSettingChanged = { [weak focus] in focus?.refreshSettingAndTrust() }
         // Double tap on the native lock / LoginWindow password field summons
         // the lock popover (full QWERTY only in root LoginWindow; PIN/pattern
         // or QWERTY in Aqua user sessions).

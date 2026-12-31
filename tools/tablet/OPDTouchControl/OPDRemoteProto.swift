@@ -42,7 +42,7 @@ public enum OPDRemoteDecodeError: Equatable, Sendable, Error {
     case badJSON
     case badVersion            // missing / non-integer "v"
     case unsupportedVersion(Int)
-    case badPin
+    case badToken
     case badEnvelope           // missing required fields
     case unknownType(String)
     case oversizeText(Int)
@@ -129,8 +129,15 @@ public enum OPDRemoteProto {
     public static let protocolVersion: Int = 1
     public static let maxTextBytes: Int = 4096
     public static let maxEventsPerRequest: Int = 64
-    public static let pinMinLength: Int = 4
-    public static let pinMaxLength: Int = 6
+    // M20 (maintainer review, P0): the pairing credential is a high-entropy
+    // random token — a 4-digit code (10^4) is brute-forceable in seconds over
+    // the LAN. 32-symbol alphabet (no 0/O/1/I: unambiguous when read off the
+    // tablet screen), 8 symbols = 32^8 = 2^40 entropy; custom tokens may be
+    // 6–12 symbols from the same alphabet.
+    public static let tokenAlphabet: String = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    public static let tokenLength: Int = 8
+    public static let tokenMinLength: Int = 6
+    public static let tokenMaxLength: Int = 12
 
     /// Wire usage name → USB HID keyboard usage (Keyboard/Keypad page 0x07).
     /// Mirrors OPDHidKey (Keyboard/OPDKeyboardLayout.swift:154+); parity is enforced
@@ -166,9 +173,36 @@ public enum OPDRemoteProto {
         return bits
     }
 
-    public static func validatePin(_ pin: String) -> Bool {
-        guard pin.utf8.count >= pinMinLength, pin.utf8.count <= pinMaxLength else { return false }
-        return pin.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+    /// M20: case-insensitive membership check — validation accepts either case;
+    /// the BOUNDARIES normalize (the page upper-cases before sending, the store
+    /// normalizes on commit), because the server compares exactly. ASCII-only:
+    /// Unicode upper-casing can expand a token past the length guard.
+    public static func validateToken(_ token: String) -> Bool {
+        guard token.utf8.allSatisfy({ $0 < 0x80 }), token.utf8.count >= tokenMinLength, token.utf8.count <= tokenMaxLength else { return false }
+        let alphabet = Set(tokenAlphabet.utf8)
+        return token.uppercased().utf8.allSatisfy { alphabet.contains($0) }
+    }
+
+    /// M20 (cold-review follow-up, D6): the single normalization boundary — a
+    /// valid token upper-cased for storage/comparison. Legacy lower-case values
+    /// self-heal through here at launch; the Settings field commits through it.
+    public static func normalizedToken(_ token: String) -> String? {
+        guard validateToken(token) else { return nil }
+        return token.uppercased()
+    }
+
+    /// M20: high-entropy pairing token. `arc4random_uniform(n)` is uniform over
+    /// 0..<n (no modulo bias); consecutive tokens differ with overwhelming
+    /// probability (2^40 space).
+    public static func randomToken() -> String {
+        let symbols = Array(tokenAlphabet.utf8)
+        var out = String()
+        out.reserveCapacity(tokenLength)
+        for _ in 0..<tokenLength {
+            let idx = Int(arc4random_uniform(UInt32(symbols.count)))
+            out.unicodeScalars.append(UnicodeScalar(symbols[idx]))
+        }
+        return out
     }
 
     // MARK: Decode
@@ -179,7 +213,7 @@ public enum OPDRemoteProto {
         }
         guard let version = obj["v"] as? Int else { return .failure(.badVersion) }
         guard version == protocolVersion else { return .failure(.unsupportedVersion(version)) }
-        guard let pin = obj["pin"] as? String, validatePin(pin) else { return .failure(.badPin) }
+        guard let token = obj["token"] as? String, validateToken(token) else { return .failure(.badToken) }
 
         if let rawEvents = obj["events"] as? [Any] {
             guard rawEvents.count <= maxEventsPerRequest else { return .failure(.tooManyEvents(rawEvents.count)) }

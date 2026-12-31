@@ -87,6 +87,19 @@ enum OPDFocusSuppressionPolicy {
     }
 }
 
+/// M20 (maintainer review, P1): the RESIDENT cross-process observation (AXObserver
+/// attach + proactive front-app evaluation) runs only while a setting can benefit
+/// from it — the virtual keyboard's own auto-popup setting OR the phone-keyboard
+/// listener (the M7 focus token lives off this observation). Both off → the
+/// observer detaches and the app stops paying per-app-switch AX costs; every
+/// user-intent path (tap / double-tap show, secure input) stays event-driven and
+/// untouched by this gate.
+enum OPDFocusObservePolicy {
+    static func shouldObserve(autoPopupEnabled: Bool, remoteKeyboardEnabled: Bool) -> Bool {
+        return autoPopupEnabled || remoteKeyboardEnabled
+    }
+}
+
 /// What the focus monitor must do after applying one AX inspection result.
 /// `notifyContextChanged` fires the M7 side-channel (phone focus token) and the
 /// panel's context/candidate reset; `autoShow`/`autoHide` are DISPLAY actions

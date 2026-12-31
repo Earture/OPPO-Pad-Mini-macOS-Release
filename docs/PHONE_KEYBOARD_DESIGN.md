@@ -38,8 +38,8 @@ App (Swift) ──OPDTouchBridge.sendKeyStateMods──▶ Feature Report 7 (kKb
 
 ## 3. 用户流程
 
-1. **平板**：设置 →「手机键盘」Section（新增，模板 = OTG 开关 `OPDSettingsViews.swift:640-662`）→ 开启监听 → 页面显示 **PIN + URL/IP**（mDNS `http://OPPO-Pad-Mini.local:8765/`，兜底 `http://<IP>:8765/`）。
-2. **手机**：Safari 打开该 URL → 首次要求输入 PIN → 页面就绪。
+1. **平板**：设置 →「手机键盘」Section（新增，模板 = OTG 开关 `OPDSettingsViews.swift:640-662`）→ 开启监听 → 页面显示 **配对令牌 + URL/IP**（mDNS `http://OPPO-Pad-Mini.local:8765/`，兜底 `http://<IP>:8765/`）。
+2. **手机**：Safari 打开该 URL → 首次要求输入配对令牌 → 页面就绪。
 3. **打字**：点页面输入区 → iOS 键盘弹出 → 逐字输入 → 页面把字符流 POST 到平板 → 平板前台出字；**手机键盘的 Return 与 Backspace（删除）键在页面 `keydown` 实时转发为平板 `enter` / `backspace` 键**（非按钮单独点击；待发送文本与键事件合并进同一请求，服务器按序解码；IME 组字期间不转发，Enter = 确认候选）；方向/Cmd 键行按物理键语义注入；**平板切换输入框时页面缓冲自动清空**（§7 focus 令牌）。
 4. **状态**：平板 popover 显示「iPhone 正在输入 · 已连接」；断连自动恢复；第二台手机连入时按属主规则处理（§6）。
 5. **键盘让位**：会话激活期间虚拟键盘保持收起（与外接硬件键盘同一策略面）；会话结束自动恢复原行为 —— 不破坏原键盘。
@@ -53,7 +53,7 @@ iPhone Safari（页面 = OPDTouchControl Resources 内置，随 app 分发）
    ▼
 OPDRemoteServer.swift（NWListener，常驻）
    ├─ OPDRemoteProto.swift   纯 Codable 协议解码 + usage 名→码映射   [Gate C 真源码单测]
-   ├─ PIN 校验 / 单键盘属主 / hello-ping 保活 / 状态回调 / focus 令牌
+   ├─ 令牌校验 / 单键盘属主 / hello-ping 保活 / 状态回调 / focus 令牌
    ▼
 OPDRemoteInjector.swift（事件 → 注入计划）
    ├─ ASCII/控制键 → OPDTouchBridge.sendKeyStateMods（Feature Report 7）  [已实证]
@@ -69,7 +69,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 
 ## 5. 协议规格（`OPDRemoteProto.swift`，纯 Swift + Codable + Sendable）
 
-信封：`{"v":1, "pin":"…", "type":"…", …}`；批量：`{"v":1, "pin":"…", "events":[…]}`。
+信封：`{"v":1, "token":"…", "type":"…", …}`；批量：`{"v":1, "token":"…", "events":[…]}`。
 
 | type | 载荷 | 注入计划 |
 |---|---|---|
@@ -82,17 +82,17 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 
 规则：
 - **fail-closed**：未知 `v`、未知 type、超限 → 400（对齐 `OPDAudioSettingsCore` 的 fail-closed 风格，`audio_settings_core_swift_test.swift:19-23` 的断言风格）。
-- 上限：单事件 `text` ≤ 4 KiB；每请求 `events` ≤ 64；PIN 4-6 位数字。**页面侧对超长输入（如整段粘贴）自行分批**，服务器只做防滥用上限 —— 注入层 1:1（每个 text 事件已 ≤ 上限，无需再拆批）。
+- 上限：单事件 `text` ≤ 4 KiB；每请求 `events` ≤ 64；配对令牌 6–12 位（32 符号字母表，无 0/O/1/I）。**页面侧对超长输入（如整段粘贴）自行分批**，服务器只做防滥用上限 —— 注入层 1:1（每个 text 事件已 ≤ 上限，无需再拆批）。
 - 草稿编辑：以 Unicode 字素比较已发送与当前草稿，只对不同的尾部发送 Backspace 后重打；`clear` 仅释放 HID 按键，不能删除文字。Return、方向键和快捷键先发送待提交文本，再结束当前草稿镜像；焦点变化丢弃尚未发送的旧字段任务。目标应用需按常规文本控件处理 Backspace；手工移动目标光标但不换字段、应用自行改写文本等情况无法由这一单向协议自动校准。
 - `usage` 名→码映射为**纯函数**，期望向量来自 **USB HID Usage Tables v1.22**（usb.org 官方表）；与 `OPDHidKey`（`OPDKeyboardLayout.swift:154+`）同表镜像 —— 因 `OPDKeyboardLayout` 拖 AppKit/AX 重依赖链（`OPDFocusMonitor` 1437 行），host 测试只编译协议真源码 + 规范向量，镜像一致性由 review + kbd 侧 E2E 覆盖兜底。
 
 ## 6. 安全与属主模型
 
-- **PIN**：设置页生成（默认 4 位随机，可改）；页面首次输入后存 Safari localStorage；错误 → 401 + 平板 toast 提示。同网明文 + 一次性 PIN、无 TLS —— 体验量级近似 AirDrop 配对码，但**传输本身不加密**（勿跨网复用；M14 措辞修正，原「AirDrop-grade」易误读为等价安全）。
-- **单键盘属主 + 自动接管**：先到先得；**第二台手机用正确 PIN 连入 → 自动接管**（旧端被顶替：保持按键释放、页面 `you:"other"` 显示「另一台手机正在输入 — 输入配对码拿回」，点 Pair 一键取回）。`/status?owner=<id>` 回 `you: "owner"|"other"|"none"`（页面身份 = sessionStorage 每标签页一个会话）；平板设置页保留「接管键盘」按钮（全量释放）。
+- **配对令牌（M20）**：高熵随机令牌 —— 32 符号字母表（无 0/O/1/I，屏上易读），8 位 = 2^40 熵；设置页可改 6–12 位、"New token" 一键重生成。**旧 4 位 PIN（10^4）秒级可爆破 → 迁移时必然重生成**（`RemoteKeyboardToken` pref）。页面首次输入后存 Safari localStorage；错误 → 401 `bad_token`。失败预算 = **按来源 IP 的滑动窗**（5 次 / 60 s，桶映射上限 64 个 IP、最旧末次失败先逐出）+ **全局指数退避**（触发 → 60 s → 120 s → …，上限 15 min；退避期间**正确令牌也被拒** → 403 `rate_limited` + `retry_after` 秒）；成功复位 trips 并只清该 IP 的桶。**跨站简单请求守卫**：POST /event 严格校验 `Host`（∈ mDNS/LAN/回环，忽略端口）、`Content-Type: application/json`（前缀、大小写不敏感、容忍 charset —— 无头 curl 也必须带）、同源 `Origin` / `Sec-Fetch-Site`（GET 豁免 —— 页面本身是文档导航）；分类计数进 `/status` `counters`。同网明文 + 无 TLS —— 体验量级近似 AirDrop 配对码，但**传输本身不加密**（勿跨网复用；M14 措辞修正，原「AirDrop-grade」易误读为等价安全）。
+- **单键盘属主 + 自动接管**：先到先得；**第二台手机用正确令牌连入 → 自动接管**（旧端被顶替：保持按键释放、页面 `you:"other"` 显示「另一台手机正在输入 — 输入配对令牌拿回」，点 Pair 一键取回）。`/status?owner=<id>` 回 `you: "owner"|"other"|"none"`（页面身份 = sessionStorage 每标签页一个会话）；平板设置页保留「接管键盘」按钮（全量释放）。
 - **模式切换开关**：页面「手机键盘 ⇄ 本机触屏」→ `local` 控制事件（§5）：`false` 释放属主（保留连接，虚拟键盘恢复），`true` 重认属主；绕过手动接受门 —— 一键切回本机触屏，无需重连。
-- **手动接受模式**：默认**关**（纯 PIN，体验同 Apple TV）；可开 —— 页面状态卡内出现「Start typing」确认钮（接受前事件 403），按下后 `accepted` 置位、按钮隐藏。
-- **日志脱敏**：复用 `OPDLogSanitizer`（`tools/tablet/OPDTouchControl/OPDLogSanitizer.swift`）—— PIN 不入日志。
+- **手动接受模式**：默认**关**（纯令牌，体验同 Apple TV）；可开 —— 页面状态卡内出现「Start typing」确认钮（接受前事件 403），按下后 `accepted` 置位、按钮隐藏。
+- **日志脱敏**：复用 `OPDLogSanitizer`（`tools/tablet/OPDTouchControl/OPDLogSanitizer.swift`）—— 令牌不入日志。
 - 无持久信任、无账号体系：关掉开关即全停。
 
 ## 7. 失败模式与边界
@@ -107,7 +107,7 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 | 登录前 loginwindow | **不可用**（用户级 agent 未运行） | 明示边界；三期若需要 = 系统 daemon 或 OPDUnlock 集成 |
 | 密码框 | HID 路径抗 secure input（锁屏键盘实证）；粘贴入密码框系统允许 | M16 实测 ✓：`sudo true` → `Password:` → 手机键击 `macos` + Enter → 干净提示行无 `Sorry, try again`，打文字不滞留剪贴板（M14 恢复） |
 | 息屏唤醒 | **风险项**：HID 键事件是否唤醒显示待验证 | 若不醒 → 补 wake 通道（内核已有 idle-lock 通知机制可参照） |
-| 多手机同网 | 单属主 + 自动接管（后连的正确 PIN 顶替先连的；旧端一键取回） | §6 |
+| 多手机同网 | 单属主 + 自动接管（后连的正确令牌顶替先连的；旧端一键取回） | §6 |
 | 多平板同网段 | 每平板独立监听 + 独立属主；mDNS 实例名带每平板 4-hex 标识（`OPPO-Pad-Mini Keyboard (xxxx)`），`/status` 回 `tablet` 位，页面显示 `tablet · xxxx`；设置页提示用本机 IP 精确指向（mDNS 名可能重复） | §6 |
 | 手机打开列表混入不可达 IP | 设置页手机 URL 只列 LAN/热点地址；169.254/16 链本地（USB-C Mac 直连链）经 `phoneURL` 剔除 —— 手机在 Wi-Fi 网段路由不到 | RFC 3927；2026-12-30 用户现场反馈 |
 | mDNS URL 行端口带千分位（`8,765`） | 端口经 `mdnsURL` seam 纯 Swift 内插建串；`Text` 字面量插值（LocalizedStringKey/`String(localized:)`）按 locale 分组整数（主机探针实证：`…:\(8765)/` → `…:8,765/`），M4 只修了 TextField `.number.grouping(.never)` 路径，漏了此路径 | macOS 26 SDK 行为；2026-12-30 用户现场反馈 |
@@ -125,14 +125,14 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 | 手机侧免装软件 | 同（Safari） | ✅ 匹配 |
 | 目标设备免装软件 | 同（内置进 OPDTouchControl） | ✅ 匹配 |
 | 焦点触发系统通知推送 | 需 Apple 生态 + 推送通道 | ⚠️ 三期可选（AWDL + 自建推送） |
-| 同 iCloud 自动发现 | 用 PIN 替代 | ⚠️ 形态不同，效果等价 |
+| 同 iCloud 自动发现 | 用配对令牌替代 | ⚠️ 形态不同，效果等价 |
 | 触控板模式 | 同通道 + CGEvent 鼠标事件 | 🔜 二期 |
 
 ## 9. 测试计划
 
 **Gate C（Red→Green，真源码）**
 - `tests/remote_proto_swift_test.swift` 直接编译生产 `OPDRemoteProto.swift`（同 `kbd_engine_swift_test.swift:1-7` 模式，禁抄写副本）。
-- 覆盖：text/key/combo 解码、PIN 校验、版本 fail-closed、超限拒绝、CJK round-trip、`usage` 名→码映射（USB HID v1.22 规范向量）、批量信封、`local` 切换事件（含缺 `active`/非 bool fail-closed）、注入计划保序（`local` 无注入）、端口格式 spec 向量、`mdnsURL` 端口无分组向量、`statusJSON` focus 位（同源编译，`testStatusFocus`）、`phoneURL` 可达性（RFC 3927 链本地剔除，同源编译 `OPDRemoteServer.swift`）。
+- 覆盖：text/key/combo 解码、令牌校验（字母表/长度/大小写不敏感/旧 PIN 失效）、版本 fail-closed、超限拒绝、CJK round-trip、`usage` 名→码映射（USB HID v1.22 规范向量）、批量信封、`local` 切换事件（含缺 `active`/非 bool fail-closed）、注入计划保序（`local` 无注入）、端口格式 spec 向量、`mdnsURL` 端口无分组向量、`statusJSON` focus 位 + `counters` 位（同源编译，`testStatusFocus`）、`phoneURL` 可达性（RFC 3927 链本地剔除，同源编译 `OPDRemoteServer.swift`）、**跨站头守卫**（Host/Origin/Sec-Fetch-Site/Content-Type 字面量向量 + `urlHost`/`allowedHosts`/`sourceID` 纯 seam）、**按 IP 有界桶 + 指数退避时间线**（触发 60 s → 翻倍 120 s → 退避期间正确令牌被拒 → 窗口后成功复位）。
 - 接线：`preflight_audit.py` `_run_swift`（`:1312`），照 `l10n_swift_test` 注册（`:1439-1444`）。
 - `check_pr_hygiene.py`：`.swift` SPDX + `tests/*_test.swift` 命名（`:175`）。
 
@@ -148,14 +148,14 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 | 文件 | 动作 | 说明 |
 |---|---|---|
 | `tools/tablet/OPDTouchControl/OPDRemoteProto.swift` | **新增** | 纯 Codable 协议 + usage 映射（Gate C 真源码） |
-| `tools/tablet/OPDTouchControl/OPDRemoteServer.swift` | **新增** | NWListener + 最小 HTTP/1.1 响应 + mDNS 发布 + PIN/属主 + 状态回调 |
+| `tools/tablet/OPDTouchControl/OPDRemoteServer.swift` | **新增** | NWListener + 最小 HTTP/1.1 响应 + mDNS 发布 + 令牌/属主 + 状态回调 |
 | `tools/tablet/OPDTouchControl/OPDRemoteInjector.swift` | **新增** | 事件→注入计划（调 `OPDTouchBridge` + `NSPasteboard`） |
-| `tools/tablet/OPDTouchControl/Resources/OPDRemoteWeb/index.html` | **新增** | 手机页面（输入区 + Enter/方向/Cmd 键行 + PIN + 状态） |
+| `tools/tablet/OPDTouchControl/Resources/OPDRemoteWeb/index.html` | **新增** | 手机页面（输入区 + Enter/方向/Cmd 键行 + 配对令牌 + 状态） |
 | `tools/tablet/OPDTouchControl/OPDHidBridge.h` / `.mm` | **修改** | `remoteKeyboardActive` 属性 + `hasKeyboardPeer` 计算属性（让位单一面） |
 | `tools/tablet/OPDTouchControl/Keyboard/OPDFocusMonitor.swift` | **修改** | 4 处 auto-popup 静默判定 → `hasKeyboardPeer` |
 | `tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardPanel.swift` | **修改** | IME `toggleVirtualKeyboard` 忽略判定 → `hasKeyboardPeer` |
 | `tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingViews.swift` | **修改** | 弹出判定 → `hasKeyboardPeer` |
-| `tools/tablet/OPDTouchControl/OPDSettingsViews.swift` | **修改** | 新增「手机键盘」Section（开关 + PIN + 端口 + URL/IP + 状态 + 接管） |
+| `tools/tablet/OPDTouchControl/OPDSettingsViews.swift` | **修改** | 新增「手机键盘」Section（开关 + 配对令牌 + 端口 + URL/IP + 状态 + 接管） |
 | `tools/tablet/OPDTouchControl/OPDLiquidGlassUI.swift` | **修改** | `remoteKeyboardActive` `@Published`（`:80` 旁）+ server 接线 + 状态栏图标判定 |
 | `tools/tablet/OPDTouchControl/OPDTouchControlWidget.swift`（可选） | **修改** | popover 状态指示「iPhone 正在输入」 |
 | `tools/tablet/OPDTouchControl/build_and_install.sh` | **修改** | swiftc 文件列表（`:43-65`）+ Resources 拷贝 |
@@ -174,13 +174,13 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 
 ## 12. 决策记录（2026-12-30 已拍板）
 
-1. **PIN 形态**：✅ **固定可改** —— 设置页显示、可改；手机输一次存 Safari localStorage，之后免输。
-2. **手动接受模式**：✅ **默认关**（纯 PIN，体验同 Apple TV）；保留开关，可开。
+1. **PIN 形态**：✅ **固定可改** —— 设置页显示、可改；手机输一次存 Safari localStorage，之后免输。（M20 取代：4 位 PIN → 高熵令牌，形态仍固定可改）
+2. **手动接受模式**：✅ **默认关**（纯 PIN，体验同 Apple TV）；保留开关，可开。（M20 取代：纯 PIN → 纯配对令牌）
 3. **MVP 范围**：✅ **锁屏场景纳入**（成本≈0，验收补测）；✅ **Android/iPad 同页兼容纳入**（零额外代码）；✅ **触控板放二期**（M3 后）。
 4. **默认端口**：✅ **固定 8765**（简单、可手输兜底），设置页可改。
 5. **开发分支**：✅ 独立分支 `phone-keyboard`（worktree `~/.local/share/opencode/worktree/43b108/phone-keyboard`），不污染主线；提交前走 pr-review 冷视角审查。
 6. **键盘让位**：✅ 手机输入时虚拟键盘不弹出（复用既有外部键盘静默策略，见 §4/§7）——原键盘零改动。
-7. **双手机抢占**：✅ **后连的正确 PIN 自动接管**（旧端被顶替，页面一键取回）—— 2026-12-30 用户拍板。
+7. **双手机抢占**：✅ **后连的正确令牌自动接管**（旧端被顶替，页面一键取回）—— 2026-12-30 用户拍板。
 8. **多平板同网段**：✅ 每平板独立属主 + mDNS 实例名带 4-hex 标识 + 设置页 IP 精确指向提示。
 
 ## 13. 冷视角审计整改记录（2026-12-30，audit `FIX_BEFORE_PR`）
@@ -209,8 +209,21 @@ OPDRemoteInjector.swift（事件 → 注入计划）
 - 页面发送前校验字段世代，旧草稿及旧按键不在换字段后重放；工具栏与键盘共用先文本后按键的队列路径。
 - 显示去抖取消不再取消焦点确认；确认查询被其他 AX 查询取代时重新安排。调度器抽为 Foundation 同源模块，覆盖重复检查与停止。
 - 无 `Intl.Segmenter` 的回退识别低代理项，避免退格留下孤立代理项；旧浏览器回退仅保证码点边界，不保证所有组合字素。
-- PIN 失败预算按监听器统一计数，最多保存 5 个时间戳，每次尝试清理过期记录；不信任客户端自报属主作为限速身份，停止时清空。
+- PIN 失败预算按监听器统一计数，最多保存 5 个时间戳，每次尝试清理过期记录；不信任客户端自报属主作为限速身份，停止时清空。（M20 取代：监听器统一计数 → 按来源 IP 有界桶 + 全局指数退避）
 
-验证范围：本轮 **host-only**，新增 DOM 边界替身执行真实页面脚本，以及 pasteboard/HID 边界替身编译真实注入器。修复前页面 5 项、注入器容量/复制、焦点确认、认证记录增长均呈 RED，修复后回归转 GREEN。旧 M16–M18 的真机记录属于旧提交，本轮未重新部署平板，仍需复测手机真实输入法、跨宿主编辑、受保护输入、热重启和并发停机；不将宿主机替身测试申报为真机验收。协议 `PAGE_VERSION` 保持 3。
+验证范围：本轮 **host-only**，新增 DOM 边界替身执行真实页面脚本，以及 pasteboard/HID 边界替身编译真实注入器。修复前页面 5 项、注入器容量/复制、焦点确认、认证记录增长均呈 RED，修复后回归转 GREEN。旧 M16–M18 的真机记录属于旧提交，本轮未重新部署平板，仍需复测手机真实输入法、跨宿主编辑、受保护输入、热重启和并发停机；不将宿主机替身测试申报为真机验收。协议 `PAGE_VERSION` 保持 3。（M20 取代：PAGE_VERSION 3 → 4，信封凭据 `pin` → `token`）
 
 第二轮冷审另补 5 项跨层边界（仍为 host-only）：拆批逐请求提交已确认的文字镜像，首个失败立即停止余批，避免重放已经生效的删除；焦点变更向注入队列提交取消屏障，页面 POST 附带已知焦点并在服务端拒绝过期焦点；长轮询携带已知焦点，避免重挂间隙丢更新；Tablet 模式取消防抖/草稿世代且服务端禁止迟到输入重新认领；多 text 批遇到外部复制时更新恢复快照；HID 设备引用通过共享、可测试的 retained slot 原子查找并持有，设备移除不能在查找与 retain 之间释放它，后台路径不进行主线程同步调用。焦点变化无法撤回已经送到系统的当前一次按键/粘贴，取消的是其后的 plan；需结合真实 AX 令牌时延理解此边界。
+
+### M20：维护者审查整改（PR #452，4 blockers + 1 merge-review finding）
+
+维护者审查（逐字见 `pr452-reviews.txt`）→ 全数整改 + 同源回归，真机重新认证：
+
+- **P0 PIN 爆破** → 高熵配对令牌（`OPDRemoteProto`：32 符号字母表无 0/O/1/I，8 位 = 2^40 熵；可自定 6–12 位；旧 4 位 PIN 迁移时必然重生成 —— `RemoteKeyboardToken` pref + 设置页令牌字段 + "New token" 按钮；store didSet 递归守卫回退）。失败预算改键：**按来源 IP 滑动窗**（5 次 / 60 s，桶映射上限 64 IP、最旧末次失败先逐出）+ **全局指数退避**（触发 → `window · 2^(trips−1)`，上限 15 min；退避期间正确令牌也被拒 → 403 `rate_limited` + `retry_after` 秒；成功复位 trips 并只清该 IP 的桶）。`validateCredentialLocked(attempted:ip:now:)` seam + `CredentialOutcome {ok, badToken, rateLimited}`；`isThrottled` seam 及其向量保留。
+- **P0 跨站简单请求爆破** → `headerRejection` 纯 seam，仅对 POST /event 强制（GET 豁免 —— 键入 URL 的文档导航发 `Sec-Fetch-Site: none`）：`Host` 存在 / 单 token / host-part ∈ allowedHosts（mDNS + LAN IP + 回环，忽略端口）；`Content-Type` 必须 `application/json`（前缀、大小写不敏感、容忍 charset —— 无头 curl 也必须带）；`Origin` 缺失或 `null` 放行，否则必须等于 `http://<Host>`；`Sec-Fetch-Site` 仅在 Origin 为真实 web origin 时校验（保住 file:// 两字段 harness）。分类计数（`header_bad_host` / `header_bad_origin` / `header_bad_site` / `header_bad_content_type`）经 `noteCounter`，暴露于 `/status` `counters`。`parseRequest` 在既有 headCap 内收集小写首值头。
+- **P1 queuedPlans 上限** — 分支已修（`tests/remote_injector_swift_test.swift:73-80` 覆盖）；审查者看到的是过期 fork head `bfd8c67`。
+- **P1 观察门** → `OPDFocusObservePolicy.shouldObserve(autoPopupEnabled:remoteKeyboardEnabled:)` seam；monitor 只门控**常驻**路径（`handleFrontAppChanged` 早退+detach、`attachObserver` 内 guard —— 覆盖事件驱动的 `reevaluateAfterExternalTap` 调用点、`refreshSettingAndTrust` 按 shouldObserve 评估/否则 detach）；tap/双击/secure 路径不门控（auto-popup 关时双击呼出仍工作）；`store.onRemoteSettingChanged` 钩子接 `focus.refreshSettingAndTrust()`；store 经注入的 `remoteEnabledProvider` 为真值源。`LESSONS_LEARNED.md` 移除 `L-23`（被此门取代）；PR 正文 `Fixes #451` → `Refs #451`。
+- **Merge-review finding** — `OPDSettingsViews.swift` `requestKeyboard(explicit:false)` 在主合并中丢失 peer 抑制条件；经共享 seam 恢复（`OPDFocusSuppressionPolicy.shouldSuppressAutoShow(silenceOnExternalKeyboard:, hasKeyboardPeer:)`，镜像 onboarding 落点）。
+- **Java skip** — `/usr/bin/javac` 存根存在但无 JDK，`shutil.which` 永不停用 APK 编译；`test_switch_serialization.py` 改真实 `-version` 探活（`_toolchainUsable`）。
+- 页面：`PAGE_VERSION` 3 → 4（仅 bump、无服务端硬门 —— 旧页退化为 400 `bad_request` → 重配对）；令牌输入正则 `/^[A-HJ-NP-Z2-9]{6,12}$/i`、`opdToken` localStorage、信封键 `token`、rate_limited 文案用 `j.retry_after`。
+- **冷审跟进（`5c005ca` 复审 → FIX_BEFORE_PR → 全数修毕）**：① [D6 major] 令牌大小写归一化死角 —— store `didSet` 提交前 `uppercased()`（两级收敛守卫）+ `loadOrMigrateRemoteToken` 启动自愈（持久化归一值）+ 新纯 seam `OPDRemoteProto.normalizedToken`（同源 Red→Green 向量）；`validateToken` 文档改为真实契约（校验大小写不敏感、**边界归一化**）+ `isASCII` 守卫（Unicode 大写可扩展越过长度门 —— 连字符向量）。② [D7 minor] 向量纠正 —— `"ABC123"` 重标（6 位含排除数字 1）+ 补 alphabet-pure 下限向量 `"ABC23"`。③ [D6 minor] 设置页令牌字段改**提交时校验**（本地草稿 + Return 提交 + 内联合法性提示 + "New token" 同步草稿；逐键回退使手输不可用）。④ [D3 minor] 未计数分支补 `noteCounter`（`auth_bad_request` / `auth_bad_token` / `auth_rate_limited`（全局退避服务路径）/ `bad_request` / `owner_taken` ×3 / `local_mode`+`focus_changed`（复用 rejection 键）/ `accept_required`，L-06）。⑤ [D6 nit] `isASCII` 守卫（同 ①）。Swift 6 严格并发下 `remoteEnabledProvider` 非隔离闭包捕获 `@MainActor` store 的告警留作未来项（现调用点全在 MainActor）。

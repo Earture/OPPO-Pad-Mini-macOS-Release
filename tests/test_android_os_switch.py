@@ -23,6 +23,18 @@ APP_CORE_JAVA = ROOT / "tools" / "android" / "opd-switch-app" / "src" / "org" / 
 APP_HOST_TEST_JAVA = ROOT / "tests" / "OpdSwitchCoreHostTest.java"
 REBOOT_MACOS_SH = ROOT / "scripts" / "reboot_to_macos.sh"
 
+
+def _toolchainUsable(*paths: str) -> bool:
+    """The macOS javac/java stubs exist without a JDK — probe them for real."""
+    for path in paths:
+        try:
+            res = subprocess.run([path, "-version"], capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if res.returncode != 0:
+            return False
+    return True
+
 GUID_BASIC_0700 = bytes([
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
     0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
@@ -458,7 +470,7 @@ class AndroidOsSwitchTests(unittest.TestCase):
     def test_android_companion_java_core_host_suite(self) -> None:
         javac = shutil.which("javac")
         java = shutil.which("java")
-        if not javac or not java:
+        if not javac or not java or not _toolchainUsable(javac, java):
             self.skipTest("JDK (javac/java) not available on host")
         cls_dir = self.tmp / "java_cls"
         cls_dir.mkdir()
@@ -503,7 +515,9 @@ class AndroidOsSwitchTests(unittest.TestCase):
             )
             if cand
         )
-        if not sdk_found or not shutil.which("javac") or not shutil.which("keytool"):
+        javac = shutil.which("javac")
+        keytool = shutil.which("keytool")
+        if not sdk_found or not javac or not keytool or not _toolchainUsable(javac):
             self.skipTest("Android SDK build-tools or JDK not installed on host")
         out_apk = self.tmp / "opd2515-os-switch.apk"
         res = subprocess.run(

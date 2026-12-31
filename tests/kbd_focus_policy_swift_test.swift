@@ -3,7 +3,12 @@
 //   1. The phone/external-keyboard peer suppresses DISPLAY only when the
 //      silence setting is on (design §12: suppression OR-ed into every
 //      decision site through one seam).
-//   2. The focus tracker's observation bookkeeping (hash / context / notify
+//   2. The RESIDENT cross-process observation (AXObserver attach + proactive
+//      front-app evaluation) runs while EITHER setting can benefit from it —
+//      the auto-popup setting OR the phone listener (M20, maintainer review
+//      P1: the M7 focus token lives off this observation; both off → unmount,
+//      user-intent paths stay event-driven and ungated).
+//   3. The focus tracker's observation bookkeeping (hash / context / notify
 //      events → phone focus token + panel context reset) ALWAYS runs — the
 //      M13 invariant: display suppression never freezes observation, and the
 //      M17 invariant: the auto-popup setting never freezes it either (same-app
@@ -34,6 +39,22 @@ private func testSuppressionPolicy() {
           "silence OFF → peer alone never suppresses (optional mode is user-controlled)")
     check(!OPDFocusSuppressionPolicy.shouldSuppressAutoShow(silenceOnExternalKeyboard: false, hasKeyboardPeer: false),
           "no peer, no silence → nothing suppressed")
+}
+
+private func testObservePolicy() {
+    // M20 (maintainer review, P1): the RESIDENT cross-process observation (AXObserver
+    // attach + proactive front-app evaluation) runs while EITHER setting can benefit
+    // from it — the virtual keyboard's auto-popup setting OR the phone listener (the
+    // M7 focus token lives off this observation). Both off → unmount (no per-app-switch
+    // AX cost); every user-intent path stays event-driven and ungated.
+    check(OPDFocusObservePolicy.shouldObserve(autoPopupEnabled: true, remoteKeyboardEnabled: false),
+          "auto-popup ON → resident observation runs")
+    check(OPDFocusObservePolicy.shouldObserve(autoPopupEnabled: false, remoteKeyboardEnabled: true),
+          "phone listener ON → resident observation runs (M7 focus token)")
+    check(OPDFocusObservePolicy.shouldObserve(autoPopupEnabled: true, remoteKeyboardEnabled: true),
+          "both ON → resident observation runs")
+    check(!OPDFocusObservePolicy.shouldObserve(autoPopupEnabled: false, remoteKeyboardEnabled: false),
+          "both OFF → resident observation unmounted")
 }
 
 private func testTrackerEditable() {
@@ -165,6 +186,7 @@ private func testTrackerAutoPopupOffObservation() {
 struct KbdFocusPolicySwiftTest {
     static func main() {
         testSuppressionPolicy()
+        testObservePolicy()
         testTrackerEditable()
         testTrackerObservationSurvivesSuppression()
         testTrackerAutoPopupOffObservation()
@@ -185,6 +207,6 @@ struct KbdFocusPolicySwiftTest {
             fputs("kbd_focus_policy_swift_test: \(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: kbd_focus_policy_swift_test (\(assertions) assertions: suppression seam + focus-tracker observation/state machine, M13 decoupling + M17 auto-popup observation GREEN)")
+        print("PASS: kbd_focus_policy_swift_test (\(assertions) assertions: suppression seam + observe gate (M20) + focus-tracker observation/state machine, M13 decoupling + M17 auto-popup observation GREEN)")
     }
 }

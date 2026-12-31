@@ -144,6 +144,12 @@ struct OPDKeyboardSettingsView: View {
     @ObservedObject var kbd: OPDKeyboardController
     var onOpenUnlockSettings: (() -> Void)? = nil
 
+    // M20 (cold-review follow-up, D6): the pairing-token field commits on
+    // Return (or via "New token") — per-keystroke reverting made typed entry
+    // unusable, so the draft lives locally and invalid input shows a hint.
+    @State private var tokenDraft = ""
+    @State private var tokenFeedback: String? = nil
+
     var body: some View {
         Form {
             Section(OPDL10n.s(en: "Status", zh: "状态")) {
@@ -214,11 +220,32 @@ struct OPDKeyboardSettingsView: View {
             Section(OPDL10n.s(en: "Phone as Keyboard (iPhone · Safari, zero install)", zh: "手机当键盘（iPhone · Safari 零安装）")) {
                 Toggle(OPDL10n.s(en: "Listen for phone keyboard on this tablet", zh: "监听手机键盘（本平板）"), isOn: $store.remoteEnabled)
                 HStack {
-                    Text(OPDL10n.s(en: "Pairing PIN", zh: "配对码 PIN"))
+                    Text(OPDL10n.s(en: "Pairing token", zh: "配对令牌"))
                     Spacer()
-                    TextField(OPDL10n.s(en: "PIN", zh: "PIN"), text: $store.remotePin)
-                        .frame(width: 96)
+                    TextField(OPDL10n.s(en: "Token", zh: "令牌"), text: $tokenDraft)
+                        .frame(width: 160)
                         .multilineTextAlignment(.center)
+                        .font(.system(.body, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .onAppear { tokenDraft = store.remoteToken }
+                        .onSubmit {
+                            if let normalized = OPDRemoteProto.normalizedToken(tokenDraft) {
+                                store.remoteToken = normalized
+                                tokenDraft = normalized
+                                tokenFeedback = nil
+                            } else {
+                                tokenFeedback = OPDL10n.s(en: "6–12 letters/digits (no 0/O/1/I)", zh: "6–12 位字母/数字（无 0/O/1/I）")
+                            }
+                        }
+                    Button(OPDL10n.s(en: "New token", zh: "新令牌")) {
+                        let fresh = OPDRemoteProto.randomToken()
+                        store.remoteToken = fresh
+                        tokenDraft = fresh
+                        tokenFeedback = nil
+                    }
+                }
+                if let tokenFeedback {
+                    Text(tokenFeedback).font(.caption).foregroundStyle(.orange)
                 }
                 HStack {
                     Text(OPDL10n.s(en: "Port", zh: "端口"))
@@ -1587,7 +1614,9 @@ struct OPDUnlockMainSettingsView: View {
     private func requestKeyboard(explicit: Bool) {
         if explicit {
             kbd.toggle()
-        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
+        } else if !kbd.isVisible && !OPDFocusSuppressionPolicy.shouldSuppressAutoShow(
+            silenceOnExternalKeyboard: kbd.silenceOnExternalKeyboard,
+            hasKeyboardPeer: store.bridge.hasKeyboardPeer) {
             kbd.show(animated: true)
         }
     }

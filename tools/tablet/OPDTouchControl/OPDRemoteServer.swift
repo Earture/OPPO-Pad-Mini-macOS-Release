@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OPDRemoteServer — phone-as-keyboard HTTP listener + mDNS publish + PIN/owner.
+// OPDRemoteServer — phone-as-keyboard HTTP listener + mDNS publish + token/owner.
 //
 // Design: docs/PHONE_KEYBOARD_DESIGN.md §4/§5/§6.
 // Transport: NWListener (always-on while enabled), minimal HTTP/1.1 (GET page,
 // GET /status, POST /event). No WebSocket, no TLS — plain text on the trusted
-// same-LAN, gated by a one-time PIN and a single owner session: the exposure is
-// comparable to typing an AirDrop pairing code, but the transport itself is
-// NOT encrypted (do not reuse it off-LAN). The phone initiates every
+// same-LAN, gated by a high-entropy pairing token and a single owner session:
+// the exposure is comparable to typing an AirDrop pairing code, but the
+// transport itself is NOT encrypted (do not reuse it off-LAN). The phone initiates every
 // connection, so the tablet only *publishes* mDNS (no Local Network TCC for
 // page loads).
 // Threading: everything runs on one serial `queue`; MainActor callers hop in
@@ -70,13 +70,17 @@ public final class OPDRemoteServer {
     // directly, so no config value is ever torn between writer and reader)
 
     private var enabledLocked = false
-    private var pinLocked = "1234"
+    // M20 (maintainer review, P0): the pairing credential is a high-entropy
+    // random token — a 4-digit code (10^4) is brute-forceable in seconds over
+    // the LAN. The store seeds this from prefs at launch; the default here only
+    // covers a server constructed before the store wires it.
+    private var tokenLocked = OPDRemoteProto.randomToken()
     private var portLocked: UInt16 = 8765
     private var manualAcceptLocked = false
     private var focusTokenLocked = ""
 
     public var enabled: Bool { get { queue.sync { self.enabledLocked } } set { queue.async { self.enabledLocked = newValue } } }
-    public var pin: String { get { queue.sync { self.pinLocked } } set { queue.async { self.pinLocked = newValue } } }
+    public var token: String { get { queue.sync { self.tokenLocked } } set { queue.async { self.tokenLocked = newValue } } }
     public var port: UInt16 { get { queue.sync { self.portLocked } } set { queue.async { self.portLocked = newValue } } }
     public var manualAccept: Bool { get { queue.sync { self.manualAcceptLocked } } set { queue.async { self.manualAcceptLocked = newValue } } }
 
@@ -159,11 +163,19 @@ public final class OPDRemoteServer {
     public static let maxConnections = 4
     public static let connReadTimeout: TimeInterval = 30
 
-    // Listener-wide failed-PIN budget: client-supplied owner labels are not
-    // identities. Store at most five timestamps and expire them on every attempt.
-    public static let badPinLimit = 5
-    public static let badPinWindow: TimeInterval = 60
-    private var badPinAttempts: [Date] = []
+    // M20 (maintainer review, P0): the failed-credential budget is keyed by the
+    // request's source IP — one noisy client cannot exhaust the whole listener's
+    // budget, and every bucket stays bounded. A trip (a bucket reaching the
+    // limit) arms a global exponential backoff (window · 2^(trips−1), capped),
+    // so an unattended brute-force run slows down instead of recovering after
+    // one idle window; the CORRECT token is also refused while backoff is live.
+    public static let badTokenLimit = 5
+    public static let badTokenWindow: TimeInterval = 60
+    public static let maxBucketedIPs = 64
+    public static let backoffCap: TimeInterval = 15 * 60
+    private var failuresByIP: [String: [Date]] = [:]
+    private var backoffUntil: Date = .distantPast
+    private var backoffTrips = 0
 
     // M9 (audit item 2): framing caps + sanitized failure counters (server queue).
     public static let headCap = 16 * 1024
@@ -245,7 +257,9 @@ public final class OPDRemoteServer {
         liveConnections.removeAll()
         pendingReads.removeAll()
         routeInfo.removeAll()
-        badPinAttempts.removeAll()
+        failuresByIP.removeAll()
+        backoffUntil = .distantPast
+        backoffTrips = 0
         statusWaiters.clear() // M18: held /status requests die with the connections (page re-polls)
         releaseOwnerLocked()
         onStatusChanged?()
@@ -380,6 +394,80 @@ public final class OPDRemoteServer {
         attempts.filter { now.timeIntervalSince($0) < window }.count >= limit
     }
 
+    // MARK: M20 (maintainer review, P0) security seams — pure statics; the host
+    // test compiles the same source and drives literal vectors
+
+    /// Host part of an `http://host[:port]/…` URL, lowercased — nil for anything
+    /// else. Ports are ignored (the page and curl both address the tablet's port).
+    internal static func urlHost(_ url: String) -> String? {
+        guard url.hasPrefix("http://") else { return nil }
+        var rest = url.dropFirst("http://".count)
+        if let slash = rest.firstIndex(of: "/") { rest = rest[..<slash] }
+        guard let host = rest.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: true).first,
+              !host.isEmpty else { return nil }
+        return String(host).lowercased()
+    }
+
+    /// Host names the tablet legitimately serves — its own mDNS name, its
+    /// LAN-IP hosts (hotspot / manual-IP fallback) and loopback (the file://
+    /// harness and `curl localhost`).
+    internal static func allowedHosts(port: UInt16) -> Set<String> {
+        var hosts: Set<String> = ["localhost", "127.0.0.1"]
+        if let mdnsHost = urlHost(mdnsURL(port: port)) { hosts.insert(mdnsHost) }
+        for url in localURLs(port: port) {
+            if let host = urlHost(url) { hosts.insert(host) }
+        }
+        return hosts
+    }
+
+    /// Cross-site simple-request guard for POST /event. Any website can fire a
+    /// `fetch(url, {mode:'no-cors'})` POST at the tablet from a phone on the
+    /// same LAN; these checks make a foreign origin's request fail closed while
+    /// the phone page (same-origin) and raw curl (no Origin) keep working. GETs
+    /// are exempt — the page itself is a plain document navigation
+    /// (Sec-Fetch-Site: none). Returns a sanitized code (also used as the
+    /// /status counter key), or nil when admitted.
+    internal static func headerRejection(headers: [String: String],
+                                          method: String,
+                                          allowedHosts: Set<String>) -> String? {
+        guard method == "POST" else { return nil }
+        let host = (headers["host"] ?? "").trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty else { return "header_bad_host" }
+        // Port ignored; a space inside the host part can never match an allowed
+        // name (single-token rule).
+        let hostName = host.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: true).first
+            .map { String($0).lowercased() } ?? ""
+        guard allowedHosts.contains(hostName) else { return "header_bad_host" }
+        let contentType = (headers["content-type"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        guard contentType.hasPrefix("application/json") else { return "header_bad_content_type" }
+        let origin = (headers["origin"] ?? "").trimmingCharacters(in: .whitespaces)
+        if !origin.isEmpty && origin != "null" {
+            guard origin.lowercased() == "http://\(host.lowercased())" else { return "header_bad_origin" }
+            // Sec-Fetch-Site is consulted ONLY for a real web origin: a file://
+            // harness sends Origin "null" (sandboxed) and must stay usable; curl
+            // sends neither header.
+            let site = (headers["sec-fetch-site"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+            if !site.isEmpty && site != "same-origin" && site != "none" { return "header_bad_site" }
+        }
+        return nil
+    }
+
+    /// Brute-force bucket key — the peer's host. `.hostPort(host: .name(_:_), _)`
+    /// is the shape a LAN client resolves to; resolved IPv4/IPv6 hosts and
+    /// anything else fall back to the endpoint's debug description so no
+    /// connection is ever unkeyed.
+    internal static func sourceID(from endpoint: NWEndpoint?) -> String {
+        guard let endpoint else { return "unknown" }
+        if case .hostPort(let host, _) = endpoint {
+            switch host {
+            case .name(let name, _): return name
+            case .ipv4, .ipv6: return String(describing: host)
+            default: return String(describing: host)
+            }
+        }
+        return String(describing: endpoint)
+    }
+
     /// Claim the keyboard for a freshly authenticated session (M11): with manual
     /// accept ON the owner starts UNACCEPTED — the tablet confirms via
     /// approveOwner(); pre-M11 the phone's envelope carried an `accept` field the
@@ -452,6 +540,10 @@ public final class OPDRemoteServer {
         public let path: String
         public let contentLength: Int
         public let body: Data
+        /// M20 (maintainer review, P0): lowercased header keys → first value
+        /// (duplicate headers keep the first, matching the Host single-token
+        /// rule); collected inside the same headCap-bounded head parse.
+        public let headers: [String: String]
     }
 
     public enum ParseOutcome {
@@ -483,6 +575,7 @@ public final class OPDRemoteServer {
         guard parts.count >= 2 else { return .failure(.badMethod) }
         var contentLength = 0
         var sawLength = false
+        var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if line.lowercased().hasPrefix("content-length:") {
                 if sawLength { return .failure(.conflictingContentLength) }
@@ -491,13 +584,22 @@ public final class OPDRemoteServer {
                 guard let n = Int(raw), n >= 0 else { return .failure(.badContentLength) }
                 contentLength = n
             }
+            // M20 (maintainer review, P0): collect headers (lowercased keys,
+            // FIRST value wins on duplicates — the Host single-token rule),
+            // bounded by the same headCap the request-line parse applies.
+            if let colon = line.firstIndex(of: ":") {
+                let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+                if !name.isEmpty && headers[name] == nil {
+                    headers[name] = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                }
+            }
         }
         guard contentLength <= bodyCap else { return .failure(.bodyTooLarge) }
         let bodyStart = headerEnd.upperBound
         guard buf.count - bodyStart >= contentLength else { return .incomplete }
         let body = buf[bodyStart..<bodyStart + contentLength]
         return .complete(ParsedRequest(method: String(parts[0]), path: String(parts[1]),
-                                       contentLength: contentLength, body: body))
+                                       contentLength: contentLength, body: body, headers: headers))
     }
 
     private func noteFailure(_ err: FramingError) {
@@ -595,7 +697,18 @@ public final class OPDRemoteServer {
             return
         }
         if req.method == "POST" && req.path == "/event" {
-            handleEvent(conn, req.body)
+            // M20 (maintainer review, P0): cross-site simple-request guard —
+            // runs before the auth budget so a foreign origin's POST never even
+            // consumes a credential attempt. Per-category counters (L-06: every
+            // reject branch is counted, never throttled by the success path).
+            let rejection = Self.headerRejection(headers: req.headers, method: req.method,
+                                                 allowedHosts: Self.allowedHosts(port: portLocked))
+            if let rejection {
+                noteCounter(rejection)
+                respond(conn, 403, "application/json", errorJSON(rejection))
+                return
+            }
+            handleEvent(conn, req.body, sourceIP: Self.sourceID(from: conn.currentPath?.remoteEndpoint))
             return
         }
         respond(conn, 404, "text/plain", Data("not found".utf8))
@@ -673,7 +786,7 @@ public final class OPDRemoteServer {
                         manualAccept: manualAcceptLocked, accepted: ownerAccepted,
                         localMode: ownerLocalMode, tabletID: tabletID,
                         focusToken: focusTokenLocked, requestedOwner: requestedOwner,
-                        held: held)
+                        held: held, counters: failureCounters)
     }
 
     /// Pure `/status` JSON seam (host test compiles the same source, Red→Green):
@@ -684,7 +797,8 @@ public final class OPDRemoteServer {
     public static func statusJSON(ownerID: String?, ownerName: String, pageVersion: Int?,
                                   manualAccept: Bool, accepted: Bool, localMode: Bool,
                                   tabletID: String, focusToken: String,
-                                  requestedOwner: String? = nil, held: Bool = false) -> Data {
+                                  requestedOwner: String? = nil, held: Bool = false,
+                                  counters: [String: Int] = [:]) -> Data {
         var you: Any = NSNull()
         if ownerID != nil {
             you = (requestedOwner ?? "") == ownerID ? "owner" : "other"
@@ -701,21 +815,65 @@ public final class OPDRemoteServer {
             "tablet": tabletID,
             "focus": focusToken,
             "held": held, // M18: true when this response was a held long-poll answer
+            "counters": counters, // M20: sanitized failure counters (framing/auth/header categories)
         ]
         return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
     }
 
-    // Internal seam: the host test exercises the live authentication budget.
-    internal var badPinBucketCount: Int { badPinAttempts.count }
-    internal func validatePINLocked(_ attempted: String, owner: String, now: Date) -> String? {
-        badPinAttempts.removeAll { now.timeIntervalSince($0) >= Self.badPinWindow }
-        if badPinAttempts.count >= Self.badPinLimit { return "rate_limited" }
-        guard attempted == pinLocked else {
-            badPinAttempts.append(now)
-            return "bad_pin"
+    // Internal seams: the host test exercises the live authentication budget
+    // with an injected clock (no wall time).
+    internal var badTokenBucketCount: Int { failuresByIP.values.reduce(0) { $0 + $1.count } }
+    internal var bucketedIPCount: Int { failuresByIP.count }
+    internal var globalBackoffRemaining: TimeInterval { max(0, backoffUntil.timeIntervalSinceNow) }
+
+    /// M20 (maintainer review, P0): credential-validation outcome.
+    internal enum CredentialOutcome: Equatable {
+        case ok
+        case badToken
+        case rateLimited(retryAfter: TimeInterval)
+    }
+
+    /// M20 (maintainer review, P0): failed-credential budget — per-source-IP
+    /// sliding-window buckets (bounded to `maxBucketedIPs`, oldest last failure
+    /// evicted first) + global exponential backoff:
+    /// - one noisy client cannot exhaust everyone's budget (per-IP keying);
+    /// - a bucket trip arms `window · 2^(trips−1)` (capped) — the CORRECT token
+    ///   is refused while backoff is live (403 rate_limited + retry_after), so a
+    ///   background brute-force run cannot recover by guessing right;
+    /// - success resets trips/backoff and clears only that IP's bucket.
+    internal func validateCredentialLocked(attempted: String, ip: String, now: Date) -> CredentialOutcome {
+        for (key, times) in failuresByIP {
+            let fresh = times.filter { now.timeIntervalSince($0) < Self.badTokenWindow }
+            if fresh.isEmpty { failuresByIP.removeValue(forKey: key) } else { failuresByIP[key] = fresh }
         }
-        badPinAttempts.removeAll()
-        return nil
+        if now < backoffUntil {
+            noteCounter("auth_rate_limited")
+            return .rateLimited(retryAfter: backoffUntil.timeIntervalSince(now))
+        }
+        guard attempted == tokenLocked else {
+            var bucket = failuresByIP[ip] ?? []
+            bucket.append(now)
+            failuresByIP[ip] = bucket
+            // Enforce the map cap after every mutation (post-append, so the
+            // invariant holds on return): oldest last failure evicted first.
+            while failuresByIP.count > Self.maxBucketedIPs {
+                guard let victim = failuresByIP.min(by: { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) })?.key else { break }
+                failuresByIP.removeValue(forKey: victim)
+            }
+            if bucket.count >= Self.badTokenLimit {
+                backoffTrips += 1
+                let window = Self.badTokenWindow * pow(2.0, Double(backoffTrips - 1))
+                backoffUntil = now + min(window, Self.backoffCap)
+                failuresByIP[ip] = []
+                noteCounter("auth_backoff")
+                return .rateLimited(retryAfter: backoffUntil.timeIntervalSince(now))
+            }
+            return .badToken
+        }
+        failuresByIP.removeValue(forKey: ip)
+        backoffTrips = 0
+        backoffUntil = .distantPast
+        return .ok
     }
 
     /// New pages attach their last observed focus. Explicit pairing and mode
@@ -726,22 +884,34 @@ public final class OPDRemoteServer {
         return nil
     }
 
-    private func handleEvent(_ conn: NWConnection, _ body: Data) {
+    private func handleEvent(_ conn: NWConnection, _ body: Data, sourceIP: String) {
         guard let envelope = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
-              let pin = envelope["pin"] as? String else {
+              let token = envelope["token"] as? String else {
+            noteCounter("auth_bad_request")
             respond(conn, 400, "application/json", errorJSON("bad_request"))
             return
         }
         let owner = ((envelope["owner"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
         let name = ((envelope["name"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
 
-        if let failure = validatePINLocked(pin, owner: owner, now: Date()) {
-            respond(conn, failure == "bad_pin" ? 401 : 403, "application/json", errorJSON(failure))
+        // M20 (maintainer review, P0): high-entropy token + per-IP bounded
+        // budget + global exponential backoff. 401 bad_token / 403 rate_limited
+        // (with retry_after seconds so the page can show a real wait time).
+        switch validateCredentialLocked(attempted: token, ip: sourceIP, now: Date()) {
+        case .ok:
+            break
+        case .badToken:
+            noteCounter("auth_bad_token")
+            respond(conn, 401, "application/json", errorJSON("bad_token"))
+            return
+        case .rateLimited(let retryAfter):
+            respond(conn, 403, "application/json", errorJSON("rate_limited", retryAfter: retryAfter))
             return
         }
 
         switch OPDRemoteProto.decode(body) {
         case .failure:
+            noteCounter("bad_request")
             respond(conn, 400, "application/json", errorJSON("bad_request"))
         case .success(let events):
             // Phone ⇄ tablet mode toggle (page switch, §6): control event — releases or
@@ -766,11 +936,13 @@ public final class OPDRemoteServer {
                     if !toggle { releaseOwnerLocked() } // hand back: peer released → tablet keyboard restored
                 case .takeover:
                     guard toggle else {
+                        noteCounter("owner_taken")
                         respond(conn, 409, "application/json", errorJSON("owner_taken"))
                         return
                     }
                     takeoverLocked(owner: owner, name: name)
                 case .ownerTaken:
+                    noteCounter("owner_taken")
                     respond(conn, 409, "application/json", errorJSON("owner_taken"))
                     return
                 }
@@ -783,6 +955,7 @@ public final class OPDRemoteServer {
             if !events.allSatisfy({ isHandshake($0) }),
                let rejection = Self.inputRejection(localMode: ownerLocalMode,
                    requestedFocus: envelope["focus"] as? String, currentFocus: focusTokenLocked) {
+                noteCounter(rejection)
                 respond(conn, rejection == "focus_changed" ? 409 : 403, "application/json", errorJSON(rejection))
                 return
             }
@@ -808,6 +981,7 @@ public final class OPDRemoteServer {
             case .sameOwner:
                 break
             case .ownerTaken:
+                noteCounter("owner_taken")
                 respond(conn, 409, "application/json", errorJSON("owner_taken"))
                 return
             }
@@ -818,6 +992,7 @@ public final class OPDRemoteServer {
             // `queue.sync`, and sync-from-own-queue traps SIGTRAP (crash loop on
             // device: __DISPATCH_WAIT_FOR_QUEUE__ ← handleEvent).
             if manualAcceptLocked && !ownerAccepted && !events.allSatisfy({ isHandshake($0) }) {
+                noteCounter("accept_required")
                 respond(conn, 403, "application/json", errorJSON("accept_required"))
                 return
             }
@@ -841,8 +1016,12 @@ public final class OPDRemoteServer {
         }
     }
 
-    private func errorJSON(_ code: String) -> Data {
-        return (try? JSONSerialization.data(withJSONObject: ["ok": false, "error": code])) ?? Data()
+    private func errorJSON(_ code: String, retryAfter: TimeInterval? = nil) -> Data {
+        var obj: [String: Any] = ["ok": false, "error": code]
+        if let retryAfter {
+            obj["retry_after"] = Int(retryAfter.rounded(.up)) // whole seconds, page-visible
+        }
+        return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
     }
 
     private func okJSON(_ count: Int) -> Data {

@@ -16,6 +16,19 @@ import time
 import unittest
 from pathlib import Path
 
+
+def _toolchainUsable(*paths: str) -> bool:
+    """The macOS javac/java stubs exist without a JDK — probe them for real."""
+    for path in paths:
+        try:
+            res = subprocess.run([path, "-version"], capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if res.returncode != 0:
+            return False
+    return True
+
+
 # Gate C loads suites by filename, without putting tests/ on sys.path.
 _fixture = Path(__file__).resolve().with_name("test_android_os_switch.py")
 _spec = importlib.util.spec_from_file_location("opd_switch_fixture", _fixture)
@@ -287,7 +300,7 @@ exec "$REAL_DD" "$@"
 class SwitchRunnerHostTests(unittest.TestCase):
     def test_late_su_result_survives_new_runner(self) -> None:
         javac, java = shutil.which("javac"), shutil.which("java")
-        if not javac or not java:
+        if not javac or not java or not _toolchainUsable(javac, java):
             self.skipTest("JDK (javac/java) not available on host")
         # The command builder checks the canonical script path, including its parents.
         with tempfile.TemporaryDirectory(prefix="opd-runner-", dir="/tmp") as root:

@@ -99,10 +99,6 @@
   1. 严格遵循**「先解压到 `/tmp/<app>.stage` → 原子替换 `/Applications/<App>.app` → 最后再 `pkill -x <Process>`（或 `launchctl kickstart -k`）」**，严禁先 `pkill` 再 `mv`，亦严禁经 SSH `nohup` 拉起第二实例。
   2. 重启后必须执行 `lsof -p $(pgrep -x <Process> | head -n 1) | grep Contents/MacOS/` 核验实际映射路径非 `.old` 且二进制字节数与刚编译产物一致；UI 改动必须配合 `scripts/pad_ui.py shot` 实机截屏确认新界面已渲染。
 
-### L-23：SwiftUI `Text` 字面量插值按 locale 分组整数 —— URL/端口等标识符严禁走 `Text("…\(n)…")`
-- **根因**：`Text("…\(value)…")` 走 `LocalizedStringKey` 插值，与 `String(localized:)` 同机制：整数按 locale 加千分位（macOS 26 SDK 主机探针实证 `String(localized: "…:\(8765)/")` → `…:8,765/`），端口 8765 渲染成 `8,765` 污染 URL；`TextField(value:format: .number.grouping(.never))` 是另一条渲染路径，修前者不连带修后者（M4 只修 TextField 路径、用户复报即此因）。
-- **硬规矩**：标识符/URL/端口/编号类字符串一律先经纯 Swift 内插建串（如 `OPDRemoteServer.mdnsURL`/`phoneURL`/`localURLs` seam）再交给 `Text(String)`；Gate C 同源向量锁死（`tests/remote_proto_swift_test.swift` 之 `testMdnsURL`/`testPortFormatting`/`testPhoneURLReachability`）；新增可能 ≥1000 的数值 `Text` 字面量插值点须自查是否为标识符。
-
 ---
 
 ## 五、离线分析与迭代效率纪律（`L-01` / `L-02` / `L-03` / `L-05`）

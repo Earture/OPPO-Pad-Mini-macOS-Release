@@ -16,6 +16,7 @@
 // AppKit/AX dependency chain too heavy for a host unit test).
 
 import Foundation
+import Network
 
 private var failures = 0
 private var assertions = 0
@@ -59,88 +60,105 @@ private func testModifierBits() {
     check(OPDRemoteProto.modifierBits(["fn"]) == nil, "unknown modifier fails closed")
 }
 
-private func testPinValidation() {
-    check(OPDRemoteProto.validatePin("1234"), "4-digit pin valid")
-    check(OPDRemoteProto.validatePin("123456"), "6-digit pin valid")
-    check(!OPDRemoteProto.validatePin("123"), "3-digit pin invalid")
-    check(!OPDRemoteProto.validatePin("1234567"), "7-digit pin invalid")
-    check(!OPDRemoteProto.validatePin("abcd"), "non-digit pin invalid")
-    check(!OPDRemoteProto.validatePin(""), "empty pin invalid")
+private func testTokenValidation() {
+    // M20 (maintainer review, P0): the pairing credential is a high-entropy token
+    // from the 32-symbol alphabet (no 0/O/1/I), 6–12 symbols, case-insensitive.
+    check(OPDRemoteProto.validateToken("K7QM2XRA"), "8-symbol token valid")
+    check(OPDRemoteProto.validateToken("ABC234"), "6-symbol token (minimum) valid")
+    check(OPDRemoteProto.validateToken(String(repeating: "A", count: 12)), "12-symbol token (maximum) valid")
+    check(!OPDRemoteProto.validateToken("ABC123"), "6 symbols containing excluded digit (1) invalid")
+    check(!OPDRemoteProto.validateToken("ABC23"), "5 symbols (below minimum) invalid — alphabet-pure floor vector")
+    check(!OPDRemoteProto.validateToken("ﬀABCDE"), "non-ASCII ligature rejected (upper-casing can expand past the length guard)")
+    check(OPDRemoteProto.normalizedToken("abc234") == "ABC234", "normalizedToken upper-cases a valid token")
+    check(OPDRemoteProto.normalizedToken("K7QM2XRA") == "K7QM2XRA", "normalizedToken idempotent on upper case")
+    check(OPDRemoteProto.normalizedToken("ABCD0F2E") == nil, "normalizedToken rejects an invalid token")
+    check(!OPDRemoteProto.validateToken(String(repeating: "A", count: 13)), "13 symbols (above maximum) invalid")
+    check(!OPDRemoteProto.validateToken("ABCD0F2E"), "0 excluded from the alphabet")
+    check(!OPDRemoteProto.validateToken("ABCDIO23"), "O and I excluded from the alphabet")
+    check(!OPDRemoteProto.validateToken("1234"), "legacy 4-digit PIN fails the token alphabet")
+    check(!OPDRemoteProto.validateToken(""), "empty token invalid")
+    check(OPDRemoteProto.validateToken("k7qm2xra"), "lower case validates (case-insensitive)")
+    // randomToken: right length, alphabet-pure, and two draws differ.
+    let a = OPDRemoteProto.randomToken()
+    let b = OPDRemoteProto.randomToken()
+    check(a.count == OPDRemoteProto.tokenLength, "randomToken length")
+    check(Set(a).isSubset(of: Set(OPDRemoteProto.tokenAlphabet)), "randomToken alphabet-pure")
+    check(a != b, "randomToken draws differ")
 }
 
 // MARK: - Decode (single-event envelope)
 
 private func testDecodeSingleEvent() {
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"text","text":"hi"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"text","text":"hi"}"#))
             == .success([.text("hi")]), "text event")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"key","usage":"enter"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"key","usage":"enter"}"#))
             == .success([.key("enter")]), "key event")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"combo","mods":["cmd"],"usage":"c"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"combo","mods":["cmd"],"usage":"c"}"#))
             == .success([.combo(["cmd"], "c")]), "combo event")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"combo","mods":[],"usage":"c"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"combo","mods":[],"usage":"c"}"#))
             == .success([.combo([], "c")]), "combo with empty mods")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"clear"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"clear"}"#))
             == .success([.clear]), "clear event")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"hello","pageVersion":3}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"hello","pageVersion":3}"#))
             == .success([.hello(pageVersion: 3)]), "hello event")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"ping"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"ping"}"#))
             == .success([.ping]), "ping event")
     // CJK round-trip: final text must survive byte-exact (no key-code round trip).
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"text","text":"你好，世界 🎉"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"text","text":"你好，世界 🎉"}"#))
             == .success([.text("你好，世界 🎉")]), "CJK preserved")
 }
 
 private func testDecodeErrors() {
     check(OPDRemoteProto.decode(data("{")) == .failure(.badJSON), "bad json")
-    check(OPDRemoteProto.decode(data(#"{"v":2,"pin":"1234","type":"clear"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":2,"token":"K7QM2XRA","type":"clear"}"#))
             == .failure(.unsupportedVersion(2)), "v=2 fail-closed")
-    check(OPDRemoteProto.decode(data(#"{"pin":"1234","type":"clear"}"#))
+    check(OPDRemoteProto.decode(data(#"{"token":"K7QM2XRA","type":"clear"}"#))
             == .failure(.badVersion), "missing version fail-closed")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"123","type":"clear"}"#))
-            == .failure(.badPin), "bad pin")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7","type":"clear"}"#))
+            == .failure(.badToken), "bad token")
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA"}"#))
             == .failure(.badEnvelope), "missing type")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"text"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"text"}"#))
             == .failure(.badEnvelope), "text without payload")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"foo"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"foo"}"#))
             == .failure(.unknownType("foo")), "unknown type")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"key","usage":"fn"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"key","usage":"fn"}"#))
             == .failure(.unknownUsage("fn")), "unknown usage in key event")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"combo","mods":["fn"],"usage":"c"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"combo","mods":["fn"],"usage":"c"}"#))
             == .failure(.unknownModifier("fn")), "unknown modifier in combo")
     let over = String(repeating: "x", count: 4097)
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"text","text":"\#(over)"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"text","text":"\#(over)"}"#))
             == .failure(.oversizeText(4097)), "4097-byte text rejected")
     let ok = String(repeating: "x", count: 4096)
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"text","text":"\#(ok)"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"text","text":"\#(ok)"}"#))
             == .success([.text(ok)]), "4096-byte text accepted")
 }
 
 // MARK: - Decode (batch envelope)
 
 private func testDecodeBatch() {
-    let json = #"{"v":1,"pin":"1234","events":[{"type":"text","text":"a"},{"type":"key","usage":"enter"},{"type":"clear"}]}"#
+    let json = #"{"v":1,"token":"K7QM2XRA","events":[{"type":"text","text":"a"},{"type":"key","usage":"enter"},{"type":"clear"}]}"#
     check(OPDRemoteProto.decode(data(json))
             == .success([.text("a"), .key("enter"), .clear]), "batch decodes in order")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","events":[]}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","events":[]}"#))
             == .success([]), "empty batch ok")
     let pingEvent = #"{"type":"ping"}"#
-    let many = #"{"v":1,"pin":"1234","events":["# + Array(repeating: pingEvent, count: 65).joined(separator: ",") + #"]}"#
+    let many = #"{"v":1,"token":"K7QM2XRA","events":["# + Array(repeating: pingEvent, count: 65).joined(separator: ",") + #"]}"#
     check(OPDRemoteProto.decode(data(many)) == .failure(.tooManyEvents(65)), "65 events rejected")
-    let manyOk = #"{"v":1,"pin":"1234","events":["# + Array(repeating: pingEvent, count: 64).joined(separator: ",") + #"]}"#
+    let manyOk = #"{"v":1,"token":"K7QM2XRA","events":["# + Array(repeating: pingEvent, count: 64).joined(separator: ",") + #"]}"#
     check(OPDRemoteProto.decode(data(manyOk)) == .success(Array(repeating: OPDRemoteEvent.ping, count: 64)), "64 events ok")
 }
 
 // MARK: - Phone ⇄ tablet mode toggle (local event)
 
 private func testLocalToggle() {
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"local","active":false}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"local","active":false}"#))
             == .success([.local(active: false)]), "local:false hands the keyboard back to the tablet")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"local","active":true}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"local","active":true}"#))
             == .success([.local(active: true)]), "local:true re-arms phone typing")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"local"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"local"}"#))
             == .failure(.badEnvelope), "local without active fails closed")
-    check(OPDRemoteProto.decode(data(#"{"v":1,"pin":"1234","type":"local","active":"yes"}"#))
+    check(OPDRemoteProto.decode(data(#"{"v":1,"token":"K7QM2XRA","type":"local","active":"yes"}"#))
             == .failure(.badEnvelope), "local with non-bool active fails closed")
 }
 
@@ -453,12 +471,59 @@ private func testRateLimit() {
           "attempt exactly 60 s old is outside the window → allowed")
 }
 
+// MARK: - M20 (maintainer review, P0): cross-site header guard + source bucketing
+
+private func testHeaderRejection() {
+    let allowed: Set<String> = ["oppo-pad-mini.local", "10.0.0.5", "localhost", "127.0.0.1"]
+    let post = ["host": "10.0.0.5:8765", "content-type": "application/json"]
+    check(OPDRemoteServer.headerRejection(headers: post, method: "POST", allowedHosts: allowed) == nil,
+          "same-origin JSON POST (LAN IP host) admitted")
+    check(OPDRemoteServer.headerRejection(headers: ["host": "OPPO-Pad-Mini.local:8765", "content-type": "application/json"], method: "POST", allowedHosts: allowed) == nil,
+          "mDNS host admitted (case-insensitive)")
+    check(OPDRemoteServer.headerRejection(headers: ["host": "localhost:8765", "content-type": "application/json"], method: "POST", allowedHosts: allowed) == nil,
+          "loopback host admitted")
+    check(OPDRemoteServer.headerRejection(headers: ["host": "10.0.0.5:8765"], method: "POST", allowedHosts: allowed) == "header_bad_content_type",
+          "missing Content-Type rejected (curl must declare JSON)")
+    check(OPDRemoteServer.headerRejection(headers: ["host": "10.0.0.5:8765", "content-type": "application/x-www-form-urlencoded"], method: "POST", allowedHosts: allowed) == "header_bad_content_type",
+          "form-POST content type rejected")
+    check(OPDRemoteServer.headerRejection(headers: ["host": "10.0.0.5:8765", "content-type": "APPLICATION/JSON; charset=utf-8"], method: "POST", allowedHosts: allowed) == nil,
+          "Content-Type match is case-insensitive with charset")
+    check(OPDRemoteServer.headerRejection(headers: ["host": "evil.example:8765", "content-type": "application/json"], method: "POST", allowedHosts: allowed) == "header_bad_host",
+          "foreign Host rejected")
+    check(OPDRemoteServer.headerRejection(headers: ["content-type": "application/json"], method: "POST", allowedHosts: allowed) == "header_bad_host",
+          "missing Host rejected")
+    check(OPDRemoteServer.headerRejection(headers: ["host": "10.0.0.5:8765", "content-type": "application/json", "origin": "http://evil.example"], method: "POST", allowedHosts: allowed) == "header_bad_origin",
+          "cross-site Origin rejected")
+    check(OPDRemoteServer.headerRejection(headers: ["host": "10.0.0.5:8765", "content-type": "application/json", "origin": "http://10.0.0.5:8765", "sec-fetch-site": "same-origin"], method: "POST", allowedHosts: allowed) == nil,
+          "same-origin Origin + Sec-Fetch-Site admitted")
+    check(OPDRemoteServer.headerRejection(headers: ["host": "10.0.0.5:8765", "content-type": "application/json", "origin": "http://10.0.0.5:8765", "sec-fetch-site": "cross-site"], method: "POST", allowedHosts: allowed) == "header_bad_site",
+          "contradicting Sec-Fetch-Site rejected")
+    // file:// harness shape: Origin "null" stays usable (Sec-Fetch-Site not consulted).
+    check(OPDRemoteServer.headerRejection(headers: ["host": "10.0.0.5:8765", "content-type": "application/json", "origin": "null"], method: "POST", allowedHosts: allowed) == nil,
+          "file:// harness (Origin null) admitted")
+    // GETs are exempt: the page itself is a document navigation.
+    check(OPDRemoteServer.headerRejection(headers: [:], method: "GET", allowedHosts: allowed) == nil,
+          "GET requests exempt (no header checks)")
+    // urlHost / allowedHosts pure seams.
+    check(OPDRemoteServer.urlHost("http://OPPO-Pad-Mini.local:8765/") == "oppo-pad-mini.local", "urlHost strips port + lowercases")
+    check(OPDRemoteServer.urlHost("http://10.0.0.5:8765/") == "10.0.0.5", "urlHost LAN IP")
+    check(OPDRemoteServer.urlHost("https://10.0.0.5/") == nil, "urlHost rejects non-http schemes")
+    check(OPDRemoteServer.urlHost("10.0.0.5") == nil, "urlHost rejects bare hosts")
+    let hosts = OPDRemoteServer.allowedHosts(port: 8765)
+    check(hosts.contains("oppo-pad-mini.local") && hosts.contains("localhost") && hosts.contains("127.0.0.1"),
+          "allowedHosts includes mDNS + loopback")
+    // sourceID: .name host case + nil fallback.
+    let named: NWEndpoint = .hostPort(host: .name("10.0.0.5", nil), port: 8765)
+    check(OPDRemoteServer.sourceID(from: named) == "10.0.0.5", "sourceID keyed by .name host")
+    check(OPDRemoteServer.sourceID(from: nil) == "unknown", "sourceID nil endpoint → unknown bucket")
+}
+
 @main
 struct RemoteProtoSwiftTestMain {
     static func main() {
         testUsageMappingAgainstHIDSpec()
         testModifierBits()
-        testPinValidation()
+        testTokenValidation()
         testDecodeSingleEvent()
         testDecodeErrors()
         testDecodeBatch()
@@ -475,6 +540,7 @@ struct RemoteProtoSwiftTestMain {
         testLifecycleGeneration()
         testOwnerDecision()
         testRateLimit()
+        testHeaderRejection()
 
         let focusFence = OPDRemoteServer()
         var focusClears = 0
@@ -496,17 +562,70 @@ struct RemoteProtoSwiftTestMain {
               "late phone input cannot reclaim sticky tablet mode")
         check(OPDRemoteServer.inputRejection(localMode: false, requestedFocus: "B", currentFocus: "B") == nil,
               "current-field phone input remains admissible")
+        // M20 (maintainer review, P0): per-source-IP bounded buckets + global
+        // exponential backoff, driven with an injected clock.
         let budget = OPDRemoteServer()
         let epoch = Date(timeIntervalSince1970: 100)
-        for n in 0..<1000 { _ = budget.validatePINLocked("wrong", owner: "visitor-\(n)", now: epoch) }
-        check(budget.badPinBucketCount <= OPDRemoteServer.badPinLimit,
-              "untrusted owner churn cannot grow authentication state beyond the attempt budget")
-        _ = budget.validatePINLocked("1234", owner: "fresh", now: epoch.addingTimeInterval(61))
-        check(budget.badPinBucketCount == 0, "expired failures are reclaimed without revisiting every owner")
+        for _ in 0..<1000 { _ = budget.validateCredentialLocked(attempted: "wrong", ip: "10.0.0.5", now: epoch) }
+        check(budget.badTokenBucketCount <= OPDRemoteServer.badTokenLimit,
+              "one source's churn cannot grow its bucket beyond the attempt budget")
+        let churn = OPDRemoteServer()
+        for n in 0..<200 { _ = churn.validateCredentialLocked(attempted: "wrong", ip: "10.0.\(n / 250).\(n % 250)", now: epoch) }
+        check(churn.bucketedIPCount <= OPDRemoteServer.maxBucketedIPs,
+              "multi-source churn stays bounded to the bucket-map cap")
+        let expiry = OPDRemoteServer()
+        expiry.token = "K7QM2XRA"
+        check(expiry.token == "K7QM2XRA", "token setter lands before the expiry vector reads it")
+        for n in 0..<6 { _ = expiry.validateCredentialLocked(attempted: "wrong", ip: "10.0.3.\(n)", now: epoch) }
+        check(expiry.badTokenBucketCount == 6, "failures are recorded per source")
+        _ = expiry.validateCredentialLocked(attempted: "K7QM2XRA", ip: "10.0.3.0", now: epoch.addingTimeInterval(61))
+        check(expiry.badTokenBucketCount == 0, "expired failures are reclaimed on the next attempt")
+
+        // Backoff timeline (trip at t0+4 → window until t0+64):
+        let backoff = OPDRemoteServer()
+        backoff.token = "K7QM2XRA"
+        check(backoff.token == "K7QM2XRA", "token setter lands before the budget vectors read it")
+        let t0 = Date(timeIntervalSince1970: 1000)
+        for i in 0..<4 {
+            check(backoff.validateCredentialLocked(attempted: "wrong", ip: "10.0.0.9", now: t0.addingTimeInterval(Double(i))) == .badToken,
+                  "failures 1–4 inside the window are plain bad tokens")
+        }
+        if case .rateLimited(let r) = backoff.validateCredentialLocked(attempted: "wrong", ip: "10.0.0.9", now: t0.addingTimeInterval(4)) {
+            check(r >= 59.9 && r <= 60.1, "the 5th failure trips the bucket → 60 s global backoff")
+        } else {
+            check(false, "the 5th failure trips the bucket → 60 s global backoff")
+        }
+        if case .rateLimited(let r) = backoff.validateCredentialLocked(attempted: "K7QM2XRA", ip: "10.0.0.9", now: t0.addingTimeInterval(34)) {
+            check(r >= 29.9 && r <= 30.1, "the CORRECT token during backoff is still refused (retry_after counts down)")
+        } else {
+            check(false, "the CORRECT token during backoff is still refused (retry_after counts down)")
+        }
+        // After the window expires, failures resume; the NEXT 5 trip again with
+        // trips=2 → doubled backoff (no success reset in between).
+        for i in 0..<4 {
+            _ = backoff.validateCredentialLocked(attempted: "wrong", ip: "10.0.0.9", now: t0.addingTimeInterval(64 + Double(i)))
+        }
+        if case .rateLimited(let r) = backoff.validateCredentialLocked(attempted: "wrong", ip: "10.0.0.9", now: t0.addingTimeInterval(68)) {
+            check(r >= 119.9 && r <= 120.1, "the second trip doubles the backoff (60 s → 120 s)")
+        } else {
+            check(false, "the second trip doubles the backoff (60 s → 120 s)")
+        }
+        check(backoff.validateCredentialLocked(attempted: "K7QM2XRA", ip: "10.0.0.9", now: t0.addingTimeInterval(189)) == .ok,
+              "after the doubled window the correct token is accepted (trips reset)")
+        check(backoff.badTokenBucketCount == 0, "success clears the source's bucket")
+
+        // /status carries the sanitized failure counters.
+        let countersJSON = OPDRemoteServer.statusJSON(ownerID: nil, ownerName: "", pageVersion: nil,
+                                                      manualAccept: false, accepted: false, localMode: false,
+                                                      tabletID: "ab12", focusToken: "1:1",
+                                                      counters: ["header_bad_host": 2])
+        let countersObj = (try? JSONSerialization.jsonObject(with: countersJSON)) as? [String: Any]
+        check((countersObj?["counters"] as? [String: Any])?["header_bad_host"] as? Int == 2,
+              "status JSON carries the sanitized failure counters")
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (\(assertions) assertions, 19 suites + auth churn: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + long-poll waiter table + held flag + phone URL reachability + injection plans + HTTP framing + lifecycle stop + lifecycle generation + owner decision + bad-PIN rate limit GREEN)")
+        print("PASS: remote_proto_swift_test (\(assertions) assertions, 20 suites + auth churn/backoff: HID-spec usage map + mods + token + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + long-poll waiter table + held flag + phone URL reachability + injection plans + HTTP framing + lifecycle stop + lifecycle generation + owner decision + bad-credential rate limit + cross-site header guard + per-IP bounded buckets + exponential backoff GREEN)")
     }
 }

@@ -17,7 +17,7 @@
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
   .row button { flex: 1 1 auto; min-width: 62px; padding: 12px 8px; font-size: 15px; border-radius: 12px; border: 1px solid #c7c7cc; background: #fff; color: inherit; }
   .row button:active { background: #e5e5ea; }
-  #pin { width: 96px; font-size: 17px; padding: 8px; border-radius: 10px; border: 1px solid #c7c7cc; }
+  #token { width: 128px; font-size: 15px; padding: 8px; border-radius: 10px; border: 1px solid #c7c7cc; font-family: ui-monospace, Menlo, monospace; letter-spacing: 1px; }
   .hidden { display: none; }
   .modeRow { display: flex; gap: 8px; margin-bottom: 12px; }
   .modeBtn { flex: 1; padding: 12px 8px; font-size: 15px; border-radius: 12px; border: 1px solid #c7c7cc; background: #fff; color: inherit; font-weight: 600; }
@@ -33,10 +33,10 @@
     <div id="tabletCap" class="cap"></div>
   </div>
 
-  <div id="pinCard" class="card hidden">
-    <div style="margin-bottom:8px">Pairing code (PIN, 4–6 digits)</div>
-    <input id="pin" inputmode="numeric" maxlength="6" placeholder="1234">
-    <button id="pinBtn" style="margin-left:8px;padding:8px 14px;font-size:15px;border-radius:10px">Pair</button>
+  <div id="tokenCard" class="card hidden">
+    <div style="margin-bottom:8px">Pairing token (6–12 letters/digits, shown in the tablet's settings)</div>
+    <input id="token" maxlength="12" placeholder="e.g. K7QM2XRA" autocomplete="off" autocorrect="off" spellcheck="false">
+    <button id="tokenBtn" style="margin-left:8px;padding:8px 14px;font-size:15px;border-radius:10px">Pair</button>
   </div>
 
   <div class="card">
@@ -74,13 +74,14 @@
 <script src="opd_remote_core.js"></script>
 <script>
   "use strict";
-  // M12: PAGE_VERSION bump — every POST now rides the serial queue and the
-  // core-module draft semantics (stale v2 tabs see the mismatch banner).
-  var PAGE_VERSION = 3;
+  // M20: PAGE_VERSION 4 — the pairing credential is a high-entropy token
+  // (envelope key `token`); stale v3 pages degrade to 400 bad_request on the
+  // missing credential and re-pair through the token card.
+  var PAGE_VERSION = 4;
   var pad = document.getElementById("pad");
   var statusEl = document.getElementById("status");
-  var pinCard = document.getElementById("pinCard");
-  var pinInput = document.getElementById("pin");
+  var tokenCard = document.getElementById("tokenCard");
+  var tokenInput = document.getElementById("token");
   var connected = false;
   var manualAccept = false;
   var accepted = false;
@@ -132,20 +133,20 @@
 
   // Per-tab session identity: two tabs / two phones = two sessions, which is
   // what the server's single-owner takeover keys off (§6). sessionStorage
-  // survives reloads of the same tab; the PIN stays in localStorage.
+  // survives reloads of the same tab; the token stays in localStorage.
   var owner = sessionStorage.getItem("opdOwner");
   if (!owner) {
     owner = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     sessionStorage.setItem("opdOwner", owner);
   }
-  var pin = localStorage.getItem("opdPin") || "";
+  var token = localStorage.getItem("opdToken") || "";
 
   function setStatus(txt, cls) { statusEl.textContent = txt; statusEl.className = cls || ""; }
 
   // rawSend — the queue's sender: one request per batch. `seq` is the page's
   // strictly-increasing batch number (wire-observable; decode ignores extras).
   function rawSend(events, seq, done) {
-    var envelope = { v: 1, pin: pin, owner: owner, name: "Phone", seq: seq, focus: lastFocus, events: events };
+    var envelope = { v: 1, token: token, owner: owner, name: "Phone", seq: seq, focus: lastFocus, events: events };
     var body = JSON.stringify(envelope);
     fetch("/event", { method: "POST", headers: { "Content-Type": "application/json" }, body: body })
       .then(function (r) {
@@ -155,8 +156,8 @@
         var r = res.r, j = res.j;
         if (r.ok) {
           connected = true;
-          if (pin) localStorage.setItem("opdPin", pin);
-          pinCard.classList.add("hidden");
+          if (token) localStorage.setItem("opdToken", token);
+          tokenCard.classList.add("hidden");
           if (events[0] && events[0].type === "hello") {
             // Pairing accepted → this session holds the keyboard now (no poll wait).
             displaced = false;
@@ -173,8 +174,8 @@
           }
           done(true);
         } else if (r.status === 401) {
-          pinCard.classList.remove("hidden");
-          setStatus("wrong PIN", "err");
+          tokenCard.classList.remove("hidden");
+          setStatus("wrong token", "err");
           done(false);
         } else if (r.status === 409 && j.error === "focus_changed") {
           clearDraft();
@@ -182,13 +183,13 @@
           done(false);
         } else if (r.status === 409) {
           // Displaced by another phone (takeover, §6): lock the pad, offer
-          // one-tap re-pair with the stored code.
+          // one-tap re-pair with the stored token.
           displaced = true;
           you = "other";
           refreshUI();
-          setStatus("another phone is typing — enter pairing code to take back", "err");
-          pinInput.value = pin;
-          pinCard.classList.remove("hidden");
+          setStatus("another phone is typing — enter the pairing token to take back", "err");
+          tokenInput.value = token;
+          tokenCard.classList.remove("hidden");
           done(false);
         } else if (r.status === 403) {
           if (j.error === "local_mode") {
@@ -197,10 +198,18 @@
             refreshUI();
             setStatus("tablet mode — phone typing paused", "");
           } else if (j.error === "rate_limited") {
-            // M11: 5 wrong PINs per minute — surface the PIN card so the code can be fixed.
-            setStatus("too many wrong PIN tries — wait about a minute", "err");
-            pinInput.value = pin;
-            pinCard.classList.remove("hidden");
+            // M20: per-IP budget + global exponential backoff — surface the token
+            // card and the server's real wait time (retry_after seconds).
+            var wait = j.retry_after ? " in about " + j.retry_after + " s" : "";
+            setStatus("too many wrong tokens — try again" + wait, "err");
+            tokenInput.value = token;
+            tokenCard.classList.remove("hidden");
+          } else if (typeof j.error === "string" && j.error.indexOf("header_") === 0) {
+            // M20: cross-site simple-request guard rejected the POST (foreign
+            // Host/Origin/Content-Type) — the page itself is same-origin, so
+            // this means a stale/mis-routed tab; re-pair to recover.
+            tokenCard.classList.remove("hidden");
+            setStatus("blocked by the tablet's origin check — re-pair", "err");
           } else {
             // M11: the TABLET approves (settings → Phone as Keyboard); the page just waits.
             setStatus("waiting for accept on the tablet", "err");
@@ -339,12 +348,12 @@
     });
   });
 
-  document.getElementById("pinBtn").addEventListener("click", function () {
-    var v = pinInput.value.trim();
-    if (!/^[0-9]{4,6}$/.test(v)) { setStatus("PIN must be 4–6 digits", "err"); return; }
-    pin = v;
-    localStorage.setItem("opdPin", pin);
-    pinCard.classList.add("hidden");
+  document.getElementById("tokenBtn").addEventListener("click", function () {
+    var v = tokenInput.value.trim().toUpperCase();
+    if (!/^[A-HJ-NP-Z2-9]{6,12}$/.test(v)) { setStatus("token must be 6–12 letters/digits (no 0/O/1/I)", "err"); return; }
+    token = v;
+    localStorage.setItem("opdToken", token);
+    tokenCard.classList.add("hidden");
     send([{ type: "hello", pageVersion: PAGE_VERSION }], null);
   });
 
@@ -365,9 +374,9 @@
         }
         refreshUI();
         if (displaced) {
-          setStatus("another phone is typing — enter pairing code to take back", "err");
-          pinInput.value = pin;
-          pinCard.classList.remove("hidden");
+          setStatus("another phone is typing — enter the pairing token to take back", "err");
+          tokenInput.value = token;
+          tokenCard.classList.remove("hidden");
         } else if (connected) {
           if (manualAccept && !accepted) {
             // M11: paired but awaiting the tablet's approval — typing unlocks when accepted.
@@ -375,12 +384,12 @@
           } else {
             setStatus(localMode ? "tablet mode — phone typing paused" : "connected · " + (s.owner || "phone"), localMode ? "" : "ok");
           }
-          pinCard.classList.add("hidden");
+          tokenCard.classList.add("hidden");
         } else {
-          setStatus(localMode ? "tablet mode — phone typing paused" : (pin ? "waiting for phone…" : "enter pairing code to connect"), "");
-          // Fresh visitor (no stored PIN): expose the pairing card so zero-install
+          setStatus(localMode ? "tablet mode — phone typing paused" : (token ? "waiting for phone…" : "enter the pairing token to connect"), "");
+          // Fresh visitor (no stored token): expose the pairing card so zero-install
           // pairing works on first visit — not only after a 401.
-          if (!pin) pinCard.classList.remove("hidden");
+          if (!token) tokenCard.classList.remove("hidden");
         }
         if (s.pageVersion && s.pageVersion !== PAGE_VERSION) {
           setStatus("page version mismatch (tablet " + s.pageVersion + ")", "err");
@@ -417,7 +426,7 @@
     });
   }
   pollStatus();
-  if (pin) send([{ type: "hello", pageVersion: PAGE_VERSION }], null);
+  if (token) send([{ type: "hello", pageVersion: PAGE_VERSION }], null);
 
   // M15 (audit item): keep-alive ping. The server's 60 s idle watchdog releases
   // the owner session on POST silence — the /status GET poll does NOT refresh it —
@@ -433,12 +442,12 @@
     send([{ type: "ping" }], null);
   }
   setInterval(function () {
-    if (!pin || localMode) return;
+    if (!token || localMode) return;
     if (!OPDRemoteCore.pingDue(lastPingAt, Date.now(), OPDRemoteCore.KEEPALIVE_INTERVAL_MS)) return;
     sendPing();
   }, 5000);
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden && pin && !localMode) sendPing();
+    if (!document.hidden && token && !localMode) sendPing();
   });
 </script>
 </body>
