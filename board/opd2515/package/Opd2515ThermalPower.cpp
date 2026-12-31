@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "Opd2515PowerProto.h"
+#include "Opd2515ThermalLevel.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
@@ -990,6 +991,8 @@ static void dumpSysTrace() {
     sm8845_usbcon_printf("[sys] trace: END (%u samples)\r\n", n);
 }
 
+static opd2515_thermal_level::Mac gMacHeat;       // for thermal.macos
+
 __attribute__((noinline))
 static void notifyIopmThermal(uint8_t pressure) {
     // Map pressure 0..3 -> IOPM thermal level warning (0=nominal, 10=moderate, 30=heavy, 100=danger)
@@ -1222,6 +1225,7 @@ static void govTickOnce() {
             __atomic_store_n(&gGov.pressure, p, __ATOMIC_RELEASE);
             gGov.charge.stepDie(ts.overallMaxDeciC, blindNow != ThermalBlind::kSees, curProfile);
             __atomic_store_n(&gGov.chargePressure, gGov.charge.pressure(), __ATOMIC_RELEASE);
+            gMacHeat.hear(p);
             notifyIopmThermal(p);
         }
 
@@ -2612,6 +2616,10 @@ static int parseStage7Cmd(const char *line) {
 
 } // namespace
 
+// What macOS is to believe: the policy's level without its short moments, 0 when the policy has been silent. During a test the level of the test.
+extern "C" uint32_t opd2515_thermal_get_macos_level(void) { return gMacHeat.now(); }
+extern "C" uint32_t opd2515_thermal_macos_test_ms(void) { return gMacHeat.testMs(); }
+
 extern "C" uint8_t opd2515_thermal_get_pressure(void) {
     return __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
 }
@@ -2708,6 +2716,9 @@ extern "C" void opd2515_aod_from(uint32_t minute);
 extern "C" void opd2515_aod_to(uint32_t minute);
 extern "C" void opd2515_dpu_set_film(uint32_t on);
 extern "C" void opd2515_aod_in_sleep(uint32_t on);
+extern "C" void opd2515_thermal_mac_init(void);        // Opd2515ThermalMac.cpp
+extern "C" void opd2515_thermal_mac_set(uint32_t on);
+extern "C" void opd2515_thermal_mac_print(void);
 static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; void (*then)(uint32_t); } kTunes[] = {
     { "cpu.max0",   600u,  3801u,  nullptr,       tuneCpuMax0 },   // MHz, the six middle cores
     { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
@@ -2749,6 +2760,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "wifi.follow", 1u,   1u,     nullptr,       opd2515_wifi_tune_follow },   // 1 = along with the access point to another channel, 0 (default) = off
     { "sound.rest", 1u,    1u,     nullptr,       opd2515_audio_tune_rest },   // 1 = the sound chain is off while nobody plays or records, 0 (default) = always on
     { "power.macos", 1u,   1u,     nullptr,       opd2515_power_report_set },   // 1 (default) = powermetrics can read the clocks, 0 = not (Opd2515PowerReport.cpp)
+    { "thermal.macos", 1u, 1u,     nullptr,       opd2515_thermal_mac_set },   // 1 = macOS and its programs learn how hot the tablet is, 0 (default) = off
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {
@@ -2910,6 +2922,20 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
         const uint32_t mv = parseU32(p);
         return !(real && mv == 0u) && opd2515_battery_low(mv, real ? 1 : 0) != 0 ? 1 : -1;
     }
+    if (strcmp(arg, "pm heat") == 0) {   // what macOS gets with thermal.macos
+        opd2515_thermal_mac_print();
+        return 1;
+    }
+    if (strncmp(arg, "pm heat test ", 13) == 0) {   // <0..3> <seconds, at most 120, 0 = end>: what macOS is told, by itself back. Our own limits do not hear of it
+        opd2515_thermal_level::Force f;
+        if (!opd2515_thermal_level::forceParse(arg + 13, f)) {
+            sm8845_usbcon_printf("\r\n[thermal] usage: s6 pm heat test <0..3> <0..%u s>\r\n", opd2515_thermal_level::kForceMostS);
+            return -1;
+        }
+        gMacHeat.force(f);
+        opd2515_thermal_mac_print();
+        return 1;
+    }
     if (strncmp(arg, "pm chg_suspend", 14) == 0 && (arg[14] == '\0' || arg[14] == ' ')) {
         const char *p = arg + 14;
         uint32_t sec = parseU32(p);
@@ -2976,6 +3002,7 @@ extern "C" void opd2515_thermal_power_init(void) {
     gScmi.lock = IOLockAlloc();
     gDdr.voteLock = IOLockAlloc();
     opd2515_sensor_hid_init();
+    opd2515_thermal_mac_init();
     gGov.turboOn = 1u; // Ready when user hot-toggles `freq gov on` (governor itself defaults OFF at boot!)
     gGov.burstOn = 1u; // Phase 2 M2-A (E3 ABBA verified): dual-loop 3.1-3.8GHz burst + G0 render floor (hot-toggle `freq burst off`)
     gDdr.multiTierOn = 1u; // Phase 2 M2-B (E3 ABBA verified): 4-tier 4.8/9.6/12.8/16.5G DDR (hot-toggle `ddr multitier off`)

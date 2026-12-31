@@ -2609,6 +2609,7 @@ camera_src = KITS / 'Opd2515Camera.cpp'
 camera_svc_src = KITS / 'Opd2515CameraService.cpp'
 smc_src = KITS / 'Opd2515Smc.cpp'
 power_report_src = KITS / 'Opd2515PowerReport.cpp'
+therm_mac_src = KITS / 'Opd2515ThermalMac.cpp'
 
 # 4c2. Stage 5C Wave P4: Remoteproc (SOCCP / ADSP / WPSS) + GLINK + PMIC-GLINK Battery + LUN4 RO Firmware
 QCOM_DIR = KITS / 'qcom'
@@ -2646,6 +2647,7 @@ board_tasks = [
     (compile_cpp, camera_svc_src, BOARD_OUT / 'Opd2515CameraService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, smc_src, BOARD_OUT / 'Opd2515Smc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, power_report_src, BOARD_OUT / 'Opd2515PowerReport.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, therm_mac_src, BOARD_OUT / 'Opd2515ThermalMac.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
 for qname in qcom_c_names:
     qsrc = QCOM_DIR / qname
@@ -2891,6 +2893,7 @@ battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
 camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
 smc_late = BOARD_OUT / 'Opd2515Smc.late.o'
 power_report_late = BOARD_OUT / 'Opd2515PowerReport.late.o'
+therm_mac_late = BOARD_OUT / 'Opd2515ThermalMac.late.o'
 audio_dev_late = BOARD_OUT / 'Opd2515AudioDevice.late.o'
 vt_paravirt_late = BOARD_OUT / 'iris_VtParavirt.late.o'
 run_parallel([
@@ -2909,6 +2912,9 @@ run_parallel([
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515PowerReport.cpp',
            BOARD_OUT / 'Opd2515PowerReport.o', power_report_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515ThermalMac.cpp',
+           BOARD_OUT / 'Opd2515ThermalMac.o', therm_mac_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515AudioDevice.cpp',
            BOARD_OUT / 'Opd2515AudioDevice.o', audio_dev_late]),
@@ -3482,6 +3488,7 @@ objects = [
     camera_svc_late,
     smc_late,
     power_report_late,
+    therm_mac_late,
     *qcom_objs,
     BOARD_OUT / 'Opd2515Firmware.o',
     BOARD_OUT / 'Opd2515Rproc.o',
@@ -3651,6 +3658,8 @@ sources = [
     KITS / 'Opd2515SmcProto.h',
     power_report_src,
     KITS / 'Opd2515PowerReport.h',
+    therm_mac_src,
+    KITS / 'Opd2515ThermalLevel.h',
     KITS / 'Opd2515TelemetryProto.h',
     KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',
