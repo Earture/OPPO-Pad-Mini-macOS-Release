@@ -63,6 +63,7 @@ static uint64_t nowTicks() { return 0; }
 static void clockMinute() { ++minutes; }
 static int opd2515_aod_sleep_over() { return clockOver; }
 static int opd2515_battery_asleep_look(uint32_t, uint32_t) { return 0; }
+static void opd2515_flash_last_core_off() {}
 static void tellNextWake() { ++deadlines; }
 static int32_t psci(uint32_t fn, uint64_t state) {
     if (fn == kPsciSetMode) { ++modeChanges; return 0; }
