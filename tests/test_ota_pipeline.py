@@ -1345,7 +1345,10 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
             # directly before the 0x08 volume label entry at slot 0.
             root_cluster = bytearray(raw[root_off : root_off + bps * spc])
             vol_entry = bytes(root_cluster[0:32])
-            self.assertEqual(vol_entry[11], 0x08, "expected FAT32 volume label at root entry 0")
+            # mtools writes the label with attr 0x08; the macOS newfs_msdos native
+            # fallback ORs in the archive bit → 0x28 (CI runners without healthy
+            # mtools take that path). The label bit is what the LFN injection keys on.
+            self.assertNotEqual(vol_entry[11] & 0x08, 0, "expected FAT32 volume label at root entry 0")
             chk = 0
             for b in vol_entry[:11]:
                 chk = (((chk & 1) << 7) + (chk >> 1) + b) & 0xFF
