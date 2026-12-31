@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "Opd2515PowerProto.h"
+#include "Opd2515ThermalLevel.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
@@ -35,6 +36,9 @@
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
+extern "C" void opd2515_power_report_set(uint32_t on);   // Opd2515PowerReport.cpp
+extern "C" void opd2515_power_report_cpu_look(uint64_t now, const uint64_t idle[8]);
+extern "C" void opd2515_power_report_cpu_clock(uint32_t cluster, uint32_t index);
 
 typedef struct processor *processor_t;
 #define OPD_PROCESSOR_NULL ((processor_t)0)
@@ -57,6 +61,8 @@ void opd2515_battery_refresh_now(void);
 void opd2515_dpu_idle_tick(uint32_t nowMs, uint32_t inputAgoMs, int off);
 void opd2515_quiet_tick(uint32_t busiestPm, int uiBusy, int off);
 void opd2515_battery_dump(void);
+int  opd2515_battery_low(uint32_t testMv, int real);
+extern volatile uint32_t opd2515_battery_empty;
 void opd2515_battery_probe_susp_ro(void);
 void opd2515_battery_probe_out_susp_ro(void);
 void opd2515_battery_set_charge_limit(int enable, uint32_t limitPct);
@@ -146,6 +152,7 @@ static void psciSystemOff() {
     register uint64_t x3 __asm__("x3") = 0ULL;
     __asm__ volatile("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
 }
+extern "C" void opd2515_power_off_now(void) { psciSystemOff(); }   // without the way through the system
 
 static IOMemoryMap *mapDevicePage(uint64_t phys, volatile uint8_t **outVa) {
     IODeviceMemory *dm = IODeviceMemory::withRange(static_cast<IOPhysicalAddress>(phys), 0x1000u);
@@ -513,6 +520,7 @@ static bool scmiFastSet(uint32_t d, uint32_t idx) {
     __asm__ volatile("dsb sy" ::: "memory");
     ds.curLevel = lvlVal;
     ds.curKhz   = ds.levels[idx].khz;
+    opd2515_power_report_cpu_clock(d, idx);
     return true;
 }
 
@@ -983,6 +991,8 @@ static void dumpSysTrace() {
     sm8845_usbcon_printf("[sys] trace: END (%u samples)\r\n", n);
 }
 
+static opd2515_thermal_level::Mac gMacHeat;       // for thermal.macos
+
 __attribute__((noinline))
 static void notifyIopmThermal(uint8_t pressure) {
     // Map pressure 0..3 -> IOPM thermal level warning (0=nominal, 10=moderate, 30=heavy, 100=danger)
@@ -1102,6 +1112,7 @@ static void govTickOnce() {
     }
     __atomic_store_n(&gGov.lastBusyPm[0], busiest[0], __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.lastBusyPm[1], busiest[1], __ATOMIC_RELEASE);
+    opd2515_power_report_cpu_look(nowAbs, gGov.lastIdle);
 
     // 2. Read TSENS-v2 (49 sensors) every 12 ms
     tsensReadAll();
@@ -1214,6 +1225,7 @@ static void govTickOnce() {
             __atomic_store_n(&gGov.pressure, p, __ATOMIC_RELEASE);
             gGov.charge.stepDie(ts.overallMaxDeciC, blindNow != ThermalBlind::kSees, curProfile);
             __atomic_store_n(&gGov.chargePressure, gGov.charge.pressure(), __ATOMIC_RELEASE);
+            gMacHeat.hear(p);
             notifyIopmThermal(p);
         }
 
@@ -2604,6 +2616,10 @@ static int parseStage7Cmd(const char *line) {
 
 } // namespace
 
+// What macOS is to believe: the policy's level without its short moments, 0 when the policy has been silent. During a test the level of the test.
+extern "C" uint32_t opd2515_thermal_get_macos_level(void) { return gMacHeat.now(); }
+extern "C" uint32_t opd2515_thermal_macos_test_ms(void) { return gMacHeat.testMs(); }
+
 extern "C" uint8_t opd2515_thermal_get_pressure(void) {
     return __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
 }
@@ -2663,12 +2679,17 @@ extern "C" int opd2515_power_mode_set(uint32_t mode) {
 }
 
 extern "C" volatile uint32_t opd2515_touch_tap_wake, opd2515_touch_dark_sleep;  // Opd2515TouchProbe.cpp
+extern "C" void opd2515_flash_torch_dark(uint32_t on);  // Opd2515Flash.cpp
 extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
 extern "C" void opd2515_camera_set_af(uint32_t on);   // Opd2515Camera.cpp
 extern "C" void opd2515_video_tune_clock(uint32_t mhz);   // Opd2515VideoProbe.cpp
 extern "C" void opd2515_wifi_tune_follow(uint32_t on);   // Opd2515Wifi.cpp
+extern "C" void opd2515_camera_set_irq(uint32_t on);
+extern "C" void opd2515_camera_set_auto(uint32_t on);
+extern "C" void opd2515_camera_set_hz(uint32_t hz);
+extern "C" void opd2515_audio_tune_rest(uint32_t on);   // Opd2515Rproc.cpp
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE), false); }
@@ -2696,6 +2717,9 @@ extern "C" void opd2515_aod_from(uint32_t minute);
 extern "C" void opd2515_aod_to(uint32_t minute);
 extern "C" void opd2515_dpu_set_film(uint32_t on);
 extern "C" void opd2515_aod_in_sleep(uint32_t on);
+extern "C" void opd2515_thermal_mac_init(void);        // Opd2515ThermalMac.cpp
+extern "C" void opd2515_thermal_mac_set(uint32_t on);
+extern "C" void opd2515_thermal_mac_print(void);
 static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; void (*then)(uint32_t); } kTunes[] = {
     { "cpu.max0",   600u,  3801u,  nullptr,       tuneCpuMax0 },   // MHz, the six middle cores
     { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
@@ -2708,6 +2732,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.wall",   kWallMinC, kWallMaxC, nullptr, tuneWall },     // C, the limiter in hardware (stock 95)
     { "cpu.off",    kDieOffMinC, kDieOffMaxC, nullptr, tuneOff },  // C, where the tablet switches itself off (120)
     { "case.more",  1u,    kCaseMoreMaxC, &gTuneCaseC, nullptr },  // C, how much hotter the case may get before it slows the tablet down
+    { "battery.empty", 1u, 1u,     &opd2515_battery_empty, nullptr },   // 0 (default) = nothing, 1 = off in order when the battery is empty (Opd2515LowBattery.h)
     { "cpu.ahead",  1u,    1u,     &gTuneAhead,   nullptr },       // 1 (default) = where the heat goes is judged from averages, 0 = from two single readings
     { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
     { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit
@@ -2721,6 +2746,9 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
     { "display.wide", 1u,  1u,     nullptr,       opd2515_dp_set_wide },   // an external screen may be wider than 2560, up to 4K at 60 Hz (Opd2515DpWide.h)
     { "camera.af",  1u,    1u,     nullptr,       opd2515_camera_set_af },   // the rear camera focuses by itself (it does without the setting), 0 = no autofocus
+    { "camera.irq", 1u,    1u,     nullptr,       opd2515_camera_set_irq },  // 1 (default) = its thread sleeps until a picture is finished, 0 = it looks every millisecond; from the next start of a camera on
+    { "camera.auto", 1u,   1u,     nullptr,       opd2515_camera_set_auto }, // 1 = the exposure looks at every picture, moves in small steps and finds out whether lamps are on 50 or 60 Hz, 0 (default) = without that
+    { "camera.hz",  50u,   60u,    nullptr,       opd2515_camera_set_hz },   // with camera.auto 1: the mains the lamps are on, 0 (default) = it finds out
     { "sensors.macos", 1u, 1u,     nullptr,       opd2515_sensor_hid_set },    // 1 = programs can read temperatures, currents and voltages as on a Mac
     { "touch.wake", 1u,    2u,     &opd2515_touch_tap_wake, nullptr },   // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen and ends a sleep
     { "touch.sleep", 1u,   1u,     &opd2515_touch_dark_sleep, nullptr }, // the touch controller sleeps while the screen is dark
@@ -2731,6 +2759,10 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "screen.aodto", 1u,  1439u,  nullptr,       opd2515_aod_to },    // to this one, both the same = all day
     { "screen.aodsleep", 1u, 1u,   nullptr,       opd2515_aod_in_sleep },   // and it goes on while the tablet sleeps
     { "wifi.follow", 1u,   1u,     nullptr,       opd2515_wifi_tune_follow },   // 1 = along with the access point to another channel, 0 (default) = off
+    { "sound.rest", 1u,    1u,     nullptr,       opd2515_audio_tune_rest },   // 1 = the sound chain is off while nobody plays or records, 0 (default) = always on
+    { "power.macos", 1u,   1u,     nullptr,       opd2515_power_report_set },   // 1 (default) = powermetrics can read the clocks, 0 = not (Opd2515PowerReport.cpp)
+    { "thermal.macos", 1u, 1u,     nullptr,       opd2515_thermal_mac_set },   // 1 = macOS and its programs learn how hot the tablet is, 0 (default) = off
+    { "torch.dark", 1u,    1u,     nullptr,       opd2515_flash_torch_dark },   // 1 = the torch stays on when the screen goes dark, 0 (default) = off
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {
@@ -2780,6 +2812,19 @@ extern "C" int opd2515_ddr_set_auto(uint32_t on) {
     __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
     (void)ensureGovThreadStarted();
     return 0;
+}
+
+// The clocks of a cluster, slowest first, and which of them was asked for last (`most` = not known). 0 = none known yet; asks nobody.
+extern "C" uint32_t opd2515_cpu_clocks(uint32_t cluster, uint32_t *khz, uint32_t most, uint32_t *present) {
+    *present = most;
+    if (cluster >= kScmiMaxDomains || !gScmi.ok) return 0u;
+    const ScmiDomainState &ds = gScmi.dom[cluster];
+    const uint32_t n = ds.numLevels < most ? ds.numLevels : most;
+    for (uint32_t i = 0; i < n; ++i) {
+        khz[i] = ds.levels[i].khz;
+        if (ds.levels[i].level == ds.curLevel) *present = i;
+    }
+    return n;
 }
 
 extern "C" int32_t opd2515_thermal_get_gpu_deci(void) {
@@ -2873,6 +2918,26 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
         opd2515_sensor_hid_print();
         return 1;
     }
+    if (strncmp(arg, "pm lowbatt", 10) == 0 && (arg[10] == '\0' || arg[10] == ' ')) {
+        const bool real = strncmp(arg + 10, " real ", 6) == 0;   // the tablet does go off
+        const char *p = arg + (real ? 15 : 10);
+        const uint32_t mv = parseU32(p);
+        return !(real && mv == 0u) && opd2515_battery_low(mv, real ? 1 : 0) != 0 ? 1 : -1;
+    }
+    if (strcmp(arg, "pm heat") == 0) {   // what macOS gets with thermal.macos
+        opd2515_thermal_mac_print();
+        return 1;
+    }
+    if (strncmp(arg, "pm heat test ", 13) == 0) {   // <0..3> <seconds, at most 120, 0 = end>: what macOS is told, by itself back. Our own limits do not hear of it
+        opd2515_thermal_level::Force f;
+        if (!opd2515_thermal_level::forceParse(arg + 13, f)) {
+            sm8845_usbcon_printf("\r\n[thermal] usage: s6 pm heat test <0..3> <0..%u s>\r\n", opd2515_thermal_level::kForceMostS);
+            return -1;
+        }
+        gMacHeat.force(f);
+        opd2515_thermal_mac_print();
+        return 1;
+    }
     if (strncmp(arg, "pm chg_suspend", 14) == 0 && (arg[14] == '\0' || arg[14] == ' ')) {
         const char *p = arg + 14;
         uint32_t sec = parseU32(p);
@@ -2939,6 +3004,7 @@ extern "C" void opd2515_thermal_power_init(void) {
     gScmi.lock = IOLockAlloc();
     gDdr.voteLock = IOLockAlloc();
     opd2515_sensor_hid_init();
+    opd2515_thermal_mac_init();
     gGov.turboOn = 1u; // Ready when user hot-toggles `freq gov on` (governor itself defaults OFF at boot!)
     gGov.burstOn = 1u; // Phase 2 M2-A (E3 ABBA verified): dual-loop 3.1-3.8GHz burst + G0 render floor (hot-toggle `freq burst off`)
     gDdr.multiTierOn = 1u; // Phase 2 M2-B (E3 ABBA verified): 4-tier 4.8/9.6/12.8/16.5G DDR (hot-toggle `ddr multitier off`)

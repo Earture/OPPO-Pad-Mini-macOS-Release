@@ -2856,7 +2856,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 keyboardViewDidRequestGlobePicker(anchorRectInScreen: anchor)
             }
         case "combo:deck":
-            if !isVisible { show(animated: false) }
+            if !isVisible { show(animated: false, markManual: false) }
             let anchor = NSRect(x: panel.frame.maxX - 96, y: panel.frame.maxY - 34, width: 84, height: 30)
             keyboardViewDidRequestComboDeck(anchorRectInScreen: anchor)
         case "combo:close":
@@ -3182,7 +3182,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if showLoginKeyboard {
             // The user had the keyboard up when the attach raced it: bring it
             // back instead of leaving it silently folded.
-            show(animated: false)
+            show(animated: false, markManual: false)
         }
         opdKbdPerfLog(String(format: "[kbd-lock-space] attached hidden mode=%d surface=%d pinAllowed=%d style=%d frame=(%.0f,%.0f,%.0f,%.0f)",
                              presentationMode.rawValue,
@@ -3401,7 +3401,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         lockKeyboardAttached = false
     }
 
-    func show(animated: Bool = true, perfContext: OPDFocusPerfContext? = nil) {
+    func show(animated: Bool = true, perfContext: OPDFocusPerfContext? = nil, markManual: Bool = true) {
         leaveStaleNativeLockHostIfUnlocked()
         if nativeLockSpaceActive {
             showNativeLockPopover(animated: animated)
@@ -3485,6 +3485,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if !isVisible {
             visibilityGeneration &+= 1
             isVisible = true
+            if perfContext == nil && markManual && !nativeLockSpaceActive {
+                focusMonitor?.noteManualShow()
+            }
             sendIMEKeyboardState()
             refreshSystemCandidates()
             updateEdgeCapsuleAppearance()

@@ -31,8 +31,8 @@ static uint32_t coverSample = 1;
 static unsigned minutes;
 static unsigned snapshots, pulses;
 constexpr uint32_t kPollMs = 100, kDepthMax = 3, kPsciSuspend = 1, kPsciSetMode = 2, kStates[] = {0, 4, 0x1000054, 0x200b354};
-constexpr int kSaysAgain = 6;
-struct Drain {} gDrain;
+constexpr int kSaysAgain = 6, kSaysEmpty = 8;
+struct Drain { uint32_t n = 0, uv = 0; int rc = 0; } gDrain;
 static int gModeBefore;
 static void guardArm() {}
 static void drainSample() {}
@@ -62,6 +62,8 @@ static int opd2515_rpmh_sleep_votes_write() { ++votes; return 1; }
 static uint64_t nowTicks() { return 0; }
 static void clockMinute() { ++minutes; }
 static int opd2515_aod_sleep_over() { return clockOver; }
+static int opd2515_battery_asleep_look(uint32_t, uint32_t) { return 0; }
+static void opd2515_flash_last_core_off() {}
 static void tellNextWake() { ++deadlines; }
 static int32_t psci(uint32_t fn, uint64_t state) {
     if (fn == kPsciSetMode) { ++modeChanges; return 0; }
