@@ -8,7 +8,7 @@
 //     press-hold-release mirroring OPDMultiTouchKeyView drainNextQuickTap
 //     (6 ms hold + 4 ms gap) so remote taps behave exactly like on-screen taps.
 // Runs on its own serial queue; OPDTouchBridge dispatches Feature-Report writes
-// to _hidIoQueue internally (thread-safe from any queue).
+// to _hidIoQueue after acquiring a retained device from a synchronized slot.
 
 import Foundation
 import AppKit
@@ -46,14 +46,22 @@ public final class OPDRemoteInjector {
         // restore it only when nobody wrote the pasteboard in between
         // (changeCount guard — a newer user copy wins).
         let pb = NSPasteboard.general
-        let snapshot = OPDClipboardPolicy.snapshot(
+        var snapshot = OPDClipboardPolicy.snapshot(
             types: (pb.types ?? []).map(\.rawValue),
             dataFor: { t in pb.data(forType: NSPasteboard.PasteboardType(t)) })
         var ourWriteCount = 0
         for plan in plans {
             guard isCurrent() else { break }
             switch plan {
-            case .typeText(let text): ourWriteCount = typeText(text)
+            case .typeText(let text):
+                // A copy during an earlier paste becomes the new restore point
+                // before the next text plan temporarily borrows the clipboard.
+                if ourWriteCount != 0 && pb.changeCount != ourWriteCount {
+                    snapshot = OPDClipboardPolicy.snapshot(
+                        types: (pb.types ?? []).map(\.rawValue),
+                        dataFor: { pb.data(forType: NSPasteboard.PasteboardType($0)) })
+                }
+                ourWriteCount = typeText(text)
             case .keyPress(let mods, let usage): tap(mods: mods, usage: usage)
             case .clearAll: _ = bridge.clearAllKeys()
             }

@@ -90,7 +90,12 @@ public final class OPDRemoteServer {
     /// for the next 3 s poll.
     public var focusToken: String {
         get { queue.sync { self.focusTokenLocked } }
-        set { queue.async { self.focusTokenLocked = newValue; self.fireStatusWaitersLocked() } }
+        set { queue.async {
+            guard self.focusTokenLocked != newValue else { return }
+            self.focusTokenLocked = newValue
+            _ = self.onEvents?([.clear])
+            self.fireStatusWaitersLocked()
+        } }
     }
 
     /// Per-tablet identity (persisted random 4-hex, stable across launches):
@@ -580,7 +585,9 @@ public final class OPDRemoteServer {
         }
         if req.method == "GET" && (req.path == "/status" || req.path.hasPrefix("/status?")) {
             let requestedOwner = Self.ownerParam(in: req.path)
-            if Self.queryParam(in: req.path, "wait") == "1" {
+            let knownFocus = Self.queryParam(in: req.path, "focus")
+            if Self.queryParam(in: req.path, "wait") == "1",
+               knownFocus == nil || knownFocus == focusTokenLocked {
                 armStatusWaiter(conn, requestedOwner: requestedOwner) // M18: hold until the token moves
             } else {
                 respond(conn, 200, "application/json", statusJSON(requestedOwner: requestedOwner))
@@ -632,7 +639,7 @@ public final class OPDRemoteServer {
         guard q.hasPrefix("?") else { return nil }
         for pair in q.dropFirst().split(separator: "&") {
             let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            if kv.count == 2 && kv[0] == key { return String(kv[1]) }
+            if kv.count == 2 && kv[0] == key { return String(kv[1]).removingPercentEncoding }
         }
         return nil
     }
@@ -711,6 +718,14 @@ public final class OPDRemoteServer {
         return nil
     }
 
+    /// New pages attach their last observed focus. Explicit pairing and mode
+    /// controls are handled separately; stale text/keys never claim the owner.
+    internal static func inputRejection(localMode: Bool, requestedFocus: String?, currentFocus: String) -> String? {
+        if localMode { return "local_mode" }
+        if let requestedFocus, requestedFocus != currentFocus { return "focus_changed" }
+        return nil
+    }
+
     private func handleEvent(_ conn: NWConnection, _ body: Data) {
         guard let envelope = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
               let pin = envelope["pin"] as? String else {
@@ -763,6 +778,12 @@ public final class OPDRemoteServer {
                 lastActivity = Date()
                 onStatusChanged?()
                 respond(conn, 200, "application/json", statusJSON(requestedOwner: owner))
+                return
+            }
+            if !events.allSatisfy({ isHandshake($0) }),
+               let rejection = Self.inputRejection(localMode: ownerLocalMode,
+                   requestedFocus: envelope["focus"] as? String, currentFocus: focusTokenLocked) {
+                respond(conn, rejection == "focus_changed" ? 409 : 403, "application/json", errorJSON(rejection))
                 return
             }
             // Owner routing (M11, audit item 1): the keyboard changes hands ONLY

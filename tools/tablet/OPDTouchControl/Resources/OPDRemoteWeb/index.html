@@ -110,9 +110,17 @@
     localHint.classList.toggle("hidden", !localMode || displaced);
   }
 
+  function clearDraft() {
+    clearTimeout(pushTimer);
+    draftGen++;
+    pad.value = "";
+    draft = {sent: ""};
+  }
+
   function switchMode(phone) {
     var currentlyPhone = !localMode;
     if (phone === currentlyPhone) return;   // already in the requested mode
+    clearDraft();
     localMode = !phone;
     modePending = true;
     refreshUI();
@@ -137,7 +145,7 @@
   // rawSend — the queue's sender: one request per batch. `seq` is the page's
   // strictly-increasing batch number (wire-observable; decode ignores extras).
   function rawSend(events, seq, done) {
-    var envelope = { v: 1, pin: pin, owner: owner, name: "Phone", seq: seq, events: events };
+    var envelope = { v: 1, pin: pin, owner: owner, name: "Phone", seq: seq, focus: lastFocus, events: events };
     var body = JSON.stringify(envelope);
     fetch("/event", { method: "POST", headers: { "Content-Type": "application/json" }, body: body })
       .then(function (r) {
@@ -168,6 +176,10 @@
           pinCard.classList.remove("hidden");
           setStatus("wrong PIN", "err");
           done(false);
+        } else if (r.status === 409 && j.error === "focus_changed") {
+          clearDraft();
+          setStatus("tablet field changed — buffer cleared", "");
+          done(false);
         } else if (r.status === 409) {
           // Displaced by another phone (takeover, §6): lock the pad, offer
           // one-tap re-pair with the stored code.
@@ -179,7 +191,12 @@
           pinCard.classList.remove("hidden");
           done(false);
         } else if (r.status === 403) {
-          if (j.error === "rate_limited") {
+          if (j.error === "local_mode") {
+            localMode = true;
+            clearDraft();
+            refreshUI();
+            setStatus("tablet mode — phone typing paused", "");
+          } else if (j.error === "rate_limited") {
             // M11: 5 wrong PINs per minute — surface the PIN card so the code can be fixed.
             setStatus("too many wrong PIN tries — wait about a minute", "err");
             pinInput.value = pin;
@@ -237,21 +254,24 @@
   // duplicated text: the batch was built at enqueue time, before the in-flight
   // batch's ack landed). Requests ride the serial queue in order; cb fires once
   // after the LAST request, with the AND of all results.
-  function sendLazy(build, cb) {
+  function sendLazy(build, cb, mirror, gen) {
     queue.enqueueBatch(function () {
       var events = build();
       if (!events || !events.length) return [];
       return expandCapped(events);
-    }, cb);
+    }, cb, function (events) {
+      if (gen === draftGen) mirror.sent = OPDRemoteCore.applyTextEvents(mirror.sent, events);
+    }, function () { return gen === draftGen && !localMode; });
   }
 
   function pushText() {
+    if (localMode || displaced) return;
     var v = pad.value;
     // M12 (audit item 4): append-only deltas vs suffix correction for edited buffers —
     // the core module decides (same code the Gate C JSC test evaluates).
     var gen = draftGen, mirror = draft;
     sendLazy(function () { return gen === draftGen ? OPDRemoteCore.buildTextBatch(mirror.sent, v) : []; },
-              function (ok) { if (ok && gen === draftGen) mirror.sent = v; });
+              function (ok) { if (ok && gen === draftGen) mirror.sent = v; }, mirror, gen);
   }
 
   pad.addEventListener("input", function (e) {
@@ -272,6 +292,7 @@
   // mirrors stay in step. preventDefault keeps the buffer under our control; IME
   // composition is excluded (the key confirms/edits candidates there).
   function sendKeyRealtime(usage, sliceBuffer, combo) {
+    if (localMode || displaced) return;
     clearTimeout(pushTimer);
     var gen = draftGen, mirror = draft, before = pad.value;
     var after = before;
@@ -295,7 +316,7 @@
       var events = OPDRemoteCore.buildTextBatch(mirror.sent, before);
       events.push(combo ? {type: "combo", mods: [combo], usage: usage} : {type: "key", usage: usage});
       return events;
-    }, function (ok) { if (ok && gen === draftGen) mirror.sent = after; });
+    }, function (ok) { if (ok && gen === draftGen) mirror.sent = after; }, mirror, gen);
   }
 
   pad.addEventListener("keydown", function (e) {
@@ -329,7 +350,7 @@
 
   function refresh(done) {
     var held = false;
-    fetch("/status?owner=" + encodeURIComponent(owner) + "&wait=1")
+    fetch("/status?owner=" + encodeURIComponent(owner) + "&wait=1&focus=" + encodeURIComponent(lastFocus || ""))
       .then(function (r) { return r.json(); })
       .then(function (s) {
         held = !!s.held;   // M18: long-poll answer flag — drives the next-poll delay
@@ -369,10 +390,7 @@
         // the baseline (no clear); the token is "<pid>:<seq>" from /status.
         if (s.focus !== undefined) {
           if (lastFocus !== null && s.focus !== lastFocus) {
-            clearTimeout(pushTimer);
-            draftGen++;
-            pad.value = "";
-            draft = {sent: ""};
+            clearDraft();
             setStatus("tablet field changed — buffer cleared", "");
           }
           lastFocus = s.focus;

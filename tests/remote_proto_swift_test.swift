@@ -476,6 +476,26 @@ struct RemoteProtoSwiftTestMain {
         testOwnerDecision()
         testRateLimit()
 
+        let focusFence = OPDRemoteServer()
+        var focusClears = 0
+        focusFence.onEvents = { events in
+            if events == [.clear] { focusClears += 1 }
+            return true
+        }
+        focusFence.focusToken = "A"
+        _ = focusFence.focusToken
+        focusFence.focusToken = "B"
+        _ = focusFence.focusToken
+        check(focusClears == 2, "each changed focus cancels admitted old-field plans")
+        focusFence.focusToken = "B"
+        _ = focusFence.focusToken
+        check(focusClears == 2, "repeating one token does not cancel valid current-field input")
+        check(OPDRemoteServer.inputRejection(localMode: false, requestedFocus: "A", currentFocus: "B") == "focus_changed",
+              "stale-focus POST cannot inject after the field boundary")
+        check(OPDRemoteServer.inputRejection(localMode: true, requestedFocus: "B", currentFocus: "B") == "local_mode",
+              "late phone input cannot reclaim sticky tablet mode")
+        check(OPDRemoteServer.inputRejection(localMode: false, requestedFocus: "B", currentFocus: "B") == nil,
+              "current-field phone input remains admissible")
         let budget = OPDRemoteServer()
         let epoch = Date(timeIntervalSince1970: 100)
         for n in 0..<1000 { _ = budget.validatePINLocked("wrong", owner: "visitor-\(n)", now: epoch) }

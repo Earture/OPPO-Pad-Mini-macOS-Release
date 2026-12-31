@@ -1446,6 +1446,7 @@ def gate_c_host_unit_test(
 
     jobs = []
     if run_portable:
+        jobs.append(lambda: _run_cpp("hid_device_slot_host_test", ROOT / "tests/hid_device_slot_host_test.cpp", ("-pthread",)))
         for label, src_path in cpp_suites:
             jobs.append(lambda l=label, p=src_path: _run_cpp(l, p))
             if src_path in (KEYSTORE_STATE_HOST_TEST_CPP, KEYSTORE_CONFIG_HOST_TEST_CPP):

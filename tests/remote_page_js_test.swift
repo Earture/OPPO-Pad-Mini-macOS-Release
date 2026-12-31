@@ -299,10 +299,9 @@ struct RemotePageJsTestMain {
             return [[{ type: "text", text: "x" }], [{ type: "text", text: "y" }]];
           }, function (ok) { results.push(ok); });
           pendingCbs[0](false);                                 // first request fails
-          pendingCbs[1](true);
-          return results.length === 1 && results[0] === false;  // AND semantics
+          return pendingCbs.length === 1 && results.length === 1 && results[0] === false;  // AND semantics
         })()
-        """, "failed request in a multi-request batch ANDs the single cb to false")
+        """, "failed request stops remaining chunks and reports false once")
 
         expectTrue(ctx, """
         (function () {
@@ -384,6 +383,30 @@ struct RemotePageJsTestMain {
         focus.evaluateScript("reply('/event', {ok:true,events:1})")
         expectTrue(focus, "wireEvents().length === 1 && elements.pad.value === ''",
                    "focus change invalidates queued draft before it reaches the wire")
+
+        let partial = page()
+        partial.evaluateScript("input('x'.repeat(100)); runTimer(200)")
+        partial.evaluateScript("reply('/event', {ok:true,events:1})")
+        partial.evaluateScript("input(''); runTimer(200)")
+        partial.evaluateScript("reply('/event', {ok:true,events:64})")
+        partial.evaluateScript("reply('/event', {error:'busy'}, 503)")
+        partial.evaluateScript("input('z'); runTimer(200)")
+        expectTrue(partial, "wireEvents()[3].filter(function(e) {return e.usage === 'backspace';}).length === 36",
+                   "partial success commits 64 deletions before a rejected suffix; next edit cannot repeat them")
+        let splitFocus = page()
+        splitFocus.evaluateScript("input('x'.repeat(100)); runTimer(200)")
+        splitFocus.evaluateScript("reply('/event', {ok:true,events:1})")
+        splitFocus.evaluateScript("input(''); runTimer(200); runTimer(1000)")
+        splitFocus.evaluateScript("reply('/status', {focus:'B',connected:true,you:'owner',accepted:true,held:true})")
+        splitFocus.evaluateScript("reply('/event', {ok:true,events:64})")
+        expectTrue(splitFocus, "wireEvents().length === 2",
+                   "field change stops even materialized later requests of the active split job")
+        let mode = page()
+        mode.evaluateScript("input('pending'); elements.modeLocal.fire('click')")
+        mode.evaluateScript("reply('/event', {local:true,connected:false})")
+        mode.evaluateScript("timers.filter(function(t) {return t.fn && t.delay===200;}).forEach(function(t) {var f=t.fn;t.fn=null;f();})")
+        expectTrue(mode, "wireEvents().length === 1 && wireEvents()[0][0].type === 'local'",
+                   "Tablet mode cancels a pending text debounce")
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)

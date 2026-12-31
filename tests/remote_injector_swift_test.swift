@@ -49,6 +49,16 @@ func opdKbdPerfLog(_ message: String) {}
         check(pb.data(forType: .string) == Data("new copy".utf8),
               "a copy after our write but before paste settles must survive restoration")
 
+        pb.clearContents(); pb.setString("A", forType: .string)
+        var pasteNumber = 0
+        bridge.onKey = {
+            pasteNumber += 1
+            if pasteNumber == 1 { pb.clearContents(); pb.setString("B", forType: .string) }
+        }
+        injector.execute([.typeText("first"), .typeText("second")])
+        injector.drain()
+        check(pb.data(forType: .string) == Data("B".utf8),
+              "a newer copy between text plans becomes the restoration snapshot")
         bridge.onKey = nil
         let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
         let base = bridge.taps

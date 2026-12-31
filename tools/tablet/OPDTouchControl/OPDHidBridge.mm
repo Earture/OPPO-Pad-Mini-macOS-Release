@@ -24,7 +24,11 @@
 #include "Opd2515OrientProto.h"
 #include "OPDUnlockCore.h"
 #include "OPDIdleDisplayStatus.h"
+#include "OPDRetainedSlot.h"
 #include <notify.h>
+
+static void retainControlDevice(IOHIDDeviceRef device) { CFRetain(device); }
+static void releaseControlDevice(IOHIDDeviceRef device) { CFRelease(device); }
 
 void OPDObserveIdleLock(void (^handler)(void)) {
     static dispatch_once_t once;
@@ -472,6 +476,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     double                _lastTouchNormX;
     double                _lastTouchNormY;
     IOHIDDeviceRef        _ctrlDev;
+    OPDRetainedSlot<IOHIDDeviceRef, retainControlDevice, releaseControlDevice> _kbdDeviceSlot;
     IOHIDManagerRef       _extKbdMgr;
     NSMutableSet<NSValue *> *_extKbdSet;
     IONotificationPortRef _notifyPort;
@@ -529,6 +534,7 @@ static void onHidDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDevic
     (void)res; (void)sender;
     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
     if (self->_ctrlDev == dev) {
+        self->_kbdDeviceSlot.reset();
         self->_ctrlDev = NULL;
         self->_hidConnected = NO;
         [self notifyStateChanged];
@@ -636,6 +642,11 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self clearAllKeys];
     [self clearDirectTouchRect];
     [self setCurtainLockActive:NO];
+    // Every report has a retained device. Complete releases before closing the
+    // HID manager; this queue never synchronously calls back to the main queue.
+    dispatch_sync(_hidIoQueue, ^{});
+    _kbdDeviceSlot.reset();
+    _ctrlDev = NULL;
     [_pollTimer invalidate];
     _pollTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -1182,6 +1193,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     _ctrlDev = dev;
     IOReturn rc = IOHIDDeviceOpen(_ctrlDev, kIOHIDOptionsTypeNone);
     _hidConnected = (rc == kIOReturnSuccess || rc == kIOReturnExclusiveAccess);
+    _kbdDeviceSlot.reset(_hidConnected ? dev : NULL);
     if (_hidConnected) {
         [self pullFromKernelNotify:NO];
         [self pushConfigToKernelWithMode:0];
@@ -1430,12 +1442,18 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 // IOHIDDeviceSetReport Mach traps NEVER stall @MainActor / 120 Hz UI rendering!
 // -----------------------------------------------------------------------------
 - (BOOL)sendKbdInjectPacket:(const uint8_t[opd2515_kbd::kKbdInjectReportLen])pkt {
-    if (!_ctrlDev) {
+    IOHIDDeviceRef dev = _kbdDeviceSlot.copy();
+    if (!dev) {
+        // Remote injection arrives on a worker. Matching/reconnect still
+        // belongs to the main run loop; do not sync there (stop drains workers).
+        if (![NSThread isMainThread]) {
+            dispatch_async(dispatch_get_main_queue(), ^{ if (self->_hidMgr) [self reconnectIOKitIfNeeded]; });
+            return NO;
+        }
         [self reconnectIOKitIfNeeded];
-        if (!_ctrlDev) return NO;
+        dev = _kbdDeviceSlot.copy();
+        if (!dev) return NO;
     }
-    IOHIDDeviceRef dev = _ctrlDev;
-    CFRetain(dev);
     NSData *payload = [NSData dataWithBytes:pkt length:opd2515_kbd::kKbdInjectReportLen];
     dispatch_async(_hidIoQueue, ^{
         const uint8_t *bytes = (const uint8_t *)payload.bytes;

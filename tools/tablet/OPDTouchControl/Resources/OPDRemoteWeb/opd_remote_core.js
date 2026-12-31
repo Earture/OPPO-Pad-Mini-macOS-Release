@@ -163,8 +163,8 @@
   // delta. `build()` returns one event-list or a list of event-lists (multi-
   // request); all requests ship serially under this job and `cb` fires ONCE
   // after the last, with the AND of the results. An empty build skips the wire.
-  SerialQueue.prototype.enqueueBatch = function (build, cb) {
-    this.pending.push({ build: build, cb: cb });
+  SerialQueue.prototype.enqueueBatch = function (build, cb, progress, valid) {
+    this.pending.push({ build: build, cb: cb, progress: progress, valid: valid });
     this.pump();
   };
 
@@ -183,9 +183,10 @@
       var idx = 0;
       var okAll = true;
       var sendNext = function () {
+        if (job.valid && !job.valid()) { okAll = false; idx = lists.length; }
         if (idx >= lists.length) {
-          self.inflight = false;
           if (job.cb) job.cb(okAll);
+          self.inflight = false;
           self.pump();
           return;
         }
@@ -194,6 +195,8 @@
         var seq = ++self.seq;
         self.sender(list, seq, function (ok) {
           okAll = okAll && ok;
+          if (ok && job.progress) job.progress(list);
+          if (!ok) idx = lists.length; // never continue a partially rejected job
           sendNext();
         });
       };
@@ -216,6 +219,16 @@
     self.sender(events, seq, done);
   };
 
+  // Track only acknowledged edits. clear releases HID state; navigation
+  // ends a page draft separately and does not mutate this text mirror.
+  function applyTextEvents(text, events) {
+    events.forEach(function (event) {
+      if (event.type === "text") text += event.text;
+      else if (event.type === "key" && event.usage === "backspace") text = sliceLastGrapheme(text);
+    });
+    return text;
+  }
+
   global.OPDRemoteCore = {
     MAX_TEXT_BYTES: MAX_TEXT_BYTES,
     MAX_EVENTS_PER_REQUEST: MAX_EVENTS_PER_REQUEST,
@@ -229,5 +242,6 @@
     POLL_BACKOFF_MS: POLL_BACKOFF_MS,
     pollDelayMs: pollDelayMs,
     SerialQueue: SerialQueue,
+    applyTextEvents: applyTextEvents,
   };
 })(typeof globalThis !== "undefined" ? globalThis : (typeof window !== "undefined" ? window : this));
