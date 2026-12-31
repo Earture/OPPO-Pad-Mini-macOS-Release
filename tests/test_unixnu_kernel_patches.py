@@ -734,8 +734,8 @@ class UniXnuKernelPatchTests(unittest.TestCase):
 
         # 2. Validate every text_fixups entry against XNU native-text-fixup.patch constraints
         entries = tomllib.loads(board_toml)["payload"]["text_fixups"]
-        # 41 base + 14 SkyLight + 21 QuartzCore + 1 AppKit. The series keeps the original filename.
-        self.assertEqual(len(entries), 77)
+        # 41 base + 3 WiFi/audio (#250) + 36 fractional HiDPI (#450) + 12 AirPlay mirror (#447) = 92/128.
+        self.assertEqual(len(entries), 92)
         self.assertLessEqual(len(entries), 128)
         self.assertEqual(len(set(entries)), len(entries))
         limit_patch = "0038-opd2515-text-fixup-max-64.patch"
