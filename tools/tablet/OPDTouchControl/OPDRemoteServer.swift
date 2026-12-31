@@ -111,7 +111,7 @@ public final class OPDRemoteServer {
     // MARK: Callbacks (fired on the internal serial queue)
 
     /// Authenticated event batch → injector (OPDRemoteProto.injectionPlans).
-    public var onEvents: (([OPDRemoteEvent]) -> Void)?
+    public var onEvents: (([OPDRemoteEvent]) -> Bool)?
     /// Owner session flipped on/off → keyboard-suppression flag (store).
     public var onActiveChanged: ((Bool) -> Void)?
     /// Owner/status changed → store republishes connected/owner name.
@@ -154,11 +154,11 @@ public final class OPDRemoteServer {
     public static let maxConnections = 4
     public static let connReadTimeout: TimeInterval = 30
 
-    // M11 (audit item 1): bad-PIN brute-force guard — per-owner sliding window
-    // (5 failures / 60 s), then 403 rate_limited until the window slides.
+    // Listener-wide failed-PIN budget: client-supplied owner labels are not
+    // identities. Store at most five timestamps and expire them on every attempt.
     public static let badPinLimit = 5
     public static let badPinWindow: TimeInterval = 60
-    private var badPinAttempts: [String: [Date]] = [:]
+    private var badPinAttempts: [Date] = []
 
     // M9 (audit item 2): framing caps + sanitized failure counters (server queue).
     public static let headCap = 16 * 1024
@@ -185,7 +185,7 @@ public final class OPDRemoteServer {
             self.ownerName = ""
             self.ownerAccepted = false
             self.pageVersion = nil
-            self.onEvents?([.clear])
+            _ = self.onEvents?([.clear])
             self.onActiveChanged?(false)
             self.onStatusChanged?()
         }
@@ -209,6 +209,7 @@ public final class OPDRemoteServer {
         queue.async { [weak self] in
             guard let self, self.ownerID != nil, self.ownerAccepted else { return }
             self.ownerAccepted = false
+            _ = self.onEvents?([.clear])
             self.onActiveChanged?(false)
             self.onStatusChanged?()
         }
@@ -238,6 +239,8 @@ public final class OPDRemoteServer {
         for conn in liveConnections { conn.cancel() }
         liveConnections.removeAll()
         pendingReads.removeAll()
+        routeInfo.removeAll()
+        badPinAttempts.removeAll()
         statusWaiters.clear() // M18: held /status requests die with the connections (page re-polls)
         releaseOwnerLocked()
         onStatusChanged?()
@@ -285,14 +288,8 @@ public final class OPDRemoteServer {
             self.publishMDNSLocked()
             self.onStatusChanged?()
         case .failed, .cancelled:
-            self.running = false
             if case .failed = state { self.lastFailure = "listener_failed" } else { self.lastFailure = nil }
-            self.listener?.cancel()
-            self.listener = nil
-            self.mdns?.stop()
-            self.mdns = nil
-            self.releaseOwnerLocked()
-            self.onStatusChanged?()
+            self.stopLocked()
         default:
             break
         }
@@ -302,7 +299,7 @@ public final class OPDRemoteServer {
     /// rejected, live connections are capped, and every accepted connection
     /// gets a read deadline so a silent phone cannot pin a slot forever.
     internal func acceptConnection(_ gen: Int, _ conn: NWConnection) {
-        guard self.generation == gen else { conn.cancel(); return }
+        guard self.generation == gen, running else { conn.cancel(); return }
         guard self.liveConnections.count < Self.maxConnections else {
             self.noteCounter("conn_limit")
             conn.cancel()
@@ -400,7 +397,7 @@ public final class OPDRemoteServer {
         ownerAccepted = false
         ownerLocalMode = false
         pageVersion = nil
-        onEvents?([.clear])
+        _ = onEvents?([.clear])
         onActiveChanged?(false)
     }
 
@@ -413,7 +410,7 @@ public final class OPDRemoteServer {
         ownerAccepted = false
         pageVersion = nil
         ownerLocalMode = false
-        onEvents?([.clear])
+        _ = onEvents?([.clear])
         ownerID = owner.isEmpty ? "anon" : owner
         ownerName = name.isEmpty ? "Phone" : name
         ownerAccepted = !manualAcceptLocked
@@ -526,7 +523,7 @@ public final class OPDRemoteServer {
         // machine (.setup → .preparing → .ready). Without it the connection never
         // becomes usable and armed receives never fire (verified on-device + probe).
         conn.start(queue: queue)
-        receive(conn, acc: Data())
+        receive(conn, acc: Data(), generation: generation)
     }
 
     private func dropConnection(_ conn: NWConnection) {
@@ -542,8 +539,9 @@ public final class OPDRemoteServer {
     /// a single framing parse decides complete / failure / keep-reading; an EOF or
     /// error before a complete request is a truncated reject (not a partial-body
     /// route), and every failure category gets a sanitized counter.
-    private func receive(_ conn: NWConnection, acc: Data) {
+    private func receive(_ conn: NWConnection, acc: Data, generation gen: Int) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, isComplete, error in
+            guard self.generation == gen, self.running else { conn.cancel(); return }
             var next = acc
             if let data { next.append(data) }
             switch Self.parseRequest(next) {
@@ -552,7 +550,7 @@ public final class OPDRemoteServer {
                     self.noteFailure(.truncated)
                     self.respond(conn, 400, "text/plain", Data("bad request".utf8))
                 } else {
-                    self.receive(conn, acc: next)
+                    self.receive(conn, acc: next, generation: gen)
                 }
             case .complete(let req):
                 self.route(conn, req)
@@ -700,6 +698,19 @@ public final class OPDRemoteServer {
         return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
     }
 
+    // Internal seam: the host test exercises the live authentication budget.
+    internal var badPinBucketCount: Int { badPinAttempts.count }
+    internal func validatePINLocked(_ attempted: String, owner: String, now: Date) -> String? {
+        badPinAttempts.removeAll { now.timeIntervalSince($0) >= Self.badPinWindow }
+        if badPinAttempts.count >= Self.badPinLimit { return "rate_limited" }
+        guard attempted == pinLocked else {
+            badPinAttempts.append(now)
+            return "bad_pin"
+        }
+        badPinAttempts.removeAll()
+        return nil
+    }
+
     private func handleEvent(_ conn: NWConnection, _ body: Data) {
         guard let envelope = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
               let pin = envelope["pin"] as? String else {
@@ -709,22 +720,10 @@ public final class OPDRemoteServer {
         let owner = ((envelope["owner"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
         let name = ((envelope["name"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
 
-        // M11 (audit item 1): bad-PIN rate limit BEFORE the compare — 5 failures
-        // per owner per 60 s window, then 403 rate_limited until the window slides.
-        let pinKey = owner.isEmpty ? "anon" : owner
-        let now = Date()
-        var recent = (badPinAttempts[pinKey] ?? []).filter { now.timeIntervalSince($0) < Self.badPinWindow }
-        if Self.isThrottled(recent, now: now, limit: Self.badPinLimit, window: Self.badPinWindow) {
-            respond(conn, 403, "application/json", errorJSON("rate_limited"))
+        if let failure = validatePINLocked(pin, owner: owner, now: Date()) {
+            respond(conn, failure == "bad_pin" ? 401 : 403, "application/json", errorJSON(failure))
             return
         }
-        guard pin == pinLocked else {
-            recent.append(now)
-            badPinAttempts[pinKey] = recent
-            respond(conn, 401, "application/json", errorJSON("bad_pin"))
-            return
-        }
-        badPinAttempts[pinKey] = nil // success clears the session's debt
 
         switch OPDRemoteProto.decode(body) {
         case .failure:
@@ -804,7 +803,11 @@ public final class OPDRemoteServer {
             for event in events {
                 if case .hello(let version) = event { pageVersion = version }
             }
-            onEvents?(events)
+            guard onEvents?(events) ?? true else {
+                noteCounter("injection_capacity")
+                respond(conn, 503, "application/json", errorJSON("busy"))
+                return
+            }
             onStatusChanged?()
             respond(conn, 200, "application/json", okJSON(events.count))
         }
@@ -834,6 +837,7 @@ public final class OPDRemoteServer {
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 409: reason = "Conflict"
+        case 503: reason = "Service Unavailable"
         default: reason = "Error"
         }
         var out = Data("HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n".utf8)

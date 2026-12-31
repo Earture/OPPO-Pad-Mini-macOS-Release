@@ -15,7 +15,7 @@
 //   - sliceLastGrapheme: UAX #29 grapheme-aware backspace — 🙂 is TWO UTF-16
 //     code units and must die together (pre-M12 slice(0,-1) left a lone
 //     surrogate); Intl.Segmenter with a code-unit fallback.
-//   - buildTextBatch: append-only deltas vs clear+retype for edited buffers.
+//   - buildTextBatch: append-only deltas vs suffix correction for edited buffers.
 //   - buildRealtimeBatch: real-time keys (Enter/Backspace) ride in the SAME
 //     batch as the pending text — ordered arrival, no debounce race.
 //   - SerialQueue: one in-flight request at a time, FIFO arrival, strictly
@@ -59,7 +59,8 @@
     }
     // Fallback (no Intl.Segmenter): drop the last code point — never a lone surrogate.
     var last = s.charCodeAt(s.length - 1);
-    var units = last >= 0xD800 && last <= 0xDBFF ? 2 : 1;
+    var units = last >= 0xDC00 && last <= 0xDFFF && s.length > 1 &&
+      s.charCodeAt(s.length - 2) >= 0xD800 && s.charCodeAt(s.length - 2) <= 0xDBFF ? 2 : 1;
     return s.slice(0, s.length - units);
   }
 
@@ -86,16 +87,29 @@
   }
 
   /// Draft semantics: append-only buffer → delta only; edited buffer →
-  /// clear + full retype; fresh session → whole buffer; no change → nothing.
+  /// Backspace + changed suffix; fresh session → whole buffer; no change → nothing.
+  function graphemes(s) {
+    if (typeof Intl !== "undefined" && Intl.Segmenter) {
+      return Array.from(new Intl.Segmenter("en", {granularity: "grapheme"}).segment(s), function (v) { return v.segment; });
+    }
+    return Array.from(s); // older engines: code points, never split a surrogate pair
+  }
+
   function buildTextBatch(prev, next) {
-    if (!next || next === prev) return [];
-    if (!prev) return [{ type: "text", text: next }];
-    if (next.indexOf(prev) === 0) return [{ type: "text", text: next.slice(prev.length) }];
-    return [{ type: "clear" }, { type: "text", text: next }];
+    if (next === prev) return [];
+    var before = graphemes(prev), after = graphemes(next), common = 0;
+    while (common < before.length && common < after.length && before[common] === after[common]) common++;
+    var events = [];
+    // Only erase the suffix previously typed by this page. HID clear releases
+    // keys and cannot replace text; selecting all would erase unrelated content.
+    for (var i = common; i < before.length; i++) events.push({type: "key", usage: "backspace"});
+    var suffix = after.slice(common).join("");
+    if (suffix) events.push({type: "text", text: suffix});
+    return events;
   }
 
   /// Real-time key batch: the pending text flush (buildTextBatch — delta or
-  /// clear+retype) rides in the SAME batch with the key LAST, so the key always
+  /// suffix correction) rides in the SAME batch with the key LAST, so the key always
   /// lands after the text it terminates/edits. `after` is the phone buffer the
   /// page converges to: unchanged for Enter, one UAX #29 grapheme shorter for
   /// Backspace (the tablet's own backspace deletes one composed character —

@@ -13,6 +13,38 @@
 
 import Foundation
 
+/// Observation confirmation has a different lifetime from display debounces.
+/// The scheduler is injectable so repeated inspection/cancellation is exercised
+/// without AppKit or wall-clock sleeps by the same-source host test.
+final class OPDFocusConfirmation {
+    private var work: DispatchWorkItem?
+    private var generation: UInt64 = 0
+    private let enqueue: (DispatchWorkItem) -> Void
+
+    init(enqueue: @escaping (DispatchWorkItem) -> Void = {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: $0)
+    }) { self.enqueue = enqueue }
+
+    func schedule(_ action: @escaping () -> Void) {
+        cancel()
+        let gen = generation
+        let next = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.work = nil
+            action()
+        }
+        work = next
+        enqueue(next)
+    }
+
+    func cancel(displayOnly: Bool = false) {
+        guard !displayOnly else { return }
+        generation &+= 1
+        work?.cancel()
+        work = nil
+    }
+}
+
 /// The focused element's input context (drives the return key label/symbol and
 /// the candidate/prediction policy). Moved here from OPDFocusMonitor so the
 //  pure policy file can reference it without AppKit.

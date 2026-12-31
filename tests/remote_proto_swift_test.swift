@@ -18,8 +18,10 @@
 import Foundation
 
 private var failures = 0
+private var assertions = 0
 
 private func check(_ cond: Bool, _ msg: String, file: String = #file, line: Int = #line) {
+    assertions += 1
     if !cond {
         fputs("FAIL [\(file):\(line)] \(msg)\n", stderr)
         failures += 1
@@ -366,7 +368,7 @@ private func testLifecycleStop() {
     let s = OPDRemoteServer()
     var clears = 0
     var activeOn = false
-    s.onEvents = { events in for e in events { if case .clear = e { clears += 1 } } }
+    s.onEvents = { events in for e in events { if case .clear = e { clears += 1 } }; return true }
     s.onActiveChanged = { activeOn = $0 }
 
     s.seedOwnerLocked(owner: "abc", name: "Phone")
@@ -474,10 +476,17 @@ struct RemoteProtoSwiftTestMain {
         testOwnerDecision()
         testRateLimit()
 
+        let budget = OPDRemoteServer()
+        let epoch = Date(timeIntervalSince1970: 100)
+        for n in 0..<1000 { _ = budget.validatePINLocked("wrong", owner: "visitor-\(n)", now: epoch) }
+        check(budget.badPinBucketCount <= OPDRemoteServer.badPinLimit,
+              "untrusted owner churn cannot grow authentication state beyond the attempt budget")
+        _ = budget.validatePINLocked("1234", owner: "fresh", now: epoch.addingTimeInterval(61))
+        check(budget.badPinBucketCount == 0, "expired failures are reclaimed without revisiting every owner")
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_proto_swift_test (19/19 suites: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + long-poll waiter table + held flag + phone URL reachability + injection plans + HTTP framing + lifecycle stop + lifecycle generation + owner decision + bad-PIN rate limit GREEN)")
+        print("PASS: remote_proto_swift_test (\(assertions) assertions, 19 suites + auth churn: HID-spec usage map + mods + PIN + single-event decode + fail-closed errors + batch + local toggle + port formatting + mDNS URL rendering + status focus token + long-poll waiter table + held flag + phone URL reachability + injection plans + HTTP framing + lifecycle stop + lifecycle generation + owner decision + bad-PIN rate limit GREEN)")
     }
 }

@@ -77,7 +77,7 @@ final class OPDFocusMonitor {
     /// The focus identity the phone token last confirmed (M17): the settle probe
     /// compares against this, so same-field churn never re-fires the token.
     private var confirmedFocusHash: UInt = 0
-    private var confirmFocusWork: DispatchWorkItem?
+    private let focusConfirmation = OPDFocusConfirmation()
 
     private func notifyFocusedElementChanged(_ kind: OPDInputContextKind) {
         onFocusedElementChanged?(kind)
@@ -88,14 +88,9 @@ final class OPDFocusMonitor {
     /// candidate and fire `onAnyFocusChanged` only when the settled identity
     /// differs from the last confirmed one (a real field switch / departure).
     private func scheduleTokenConfirmation() {
-        confirmFocusWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.confirmFocusWork = nil
-            self.evaluateSystemFocusedElementAsync(trigger: "tokenSettle", allowHide: false)
+        focusConfirmation.schedule { [weak self] in
+            self?.evaluateSystemFocusedElementAsync(trigger: "tokenSettle", allowHide: false)
         }
-        confirmFocusWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: work)
     }
 
     var onScreenLockedDetected: (() -> Void)?
@@ -1121,7 +1116,11 @@ final class OPDFocusMonitor {
                 }
             }
             Task { @MainActor [weak self] in
-                guard let self, self.evalGeneration == gen else { return }
+                guard let self else { return }
+                guard self.evalGeneration == gen else {
+                    if trigger == "tokenSettle", self.isStarted { self.scheduleTokenConfirmation() }
+                    return
+                }
                 let found = self.applyInspectionResult(res, trigger: trigger, tStart: t0, allowHide: allowHide)
                 if scheduleFollowupIfMiss && !found && self.keyboard?.isVisible == false {
                     self.scheduleShortFollowupCheck()
@@ -1203,7 +1202,7 @@ final class OPDFocusMonitor {
         // (the phone buffer never cleared while the phone was typing).
         let suppressDisplay = isDisplaySuppressed
         if suppressDisplay {
-            cancelPendingDebounces()
+            cancelPendingDebounces(displayOnly: true)
         }
 
         if res.editable {
@@ -1460,15 +1459,14 @@ final class OPDFocusMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work) // 160 ms anti-flicker debounce
     }
 
-    private func cancelPendingDebounces() {
+    private func cancelPendingDebounces(displayOnly: Bool = false) {
         hideWork?.cancel()
         hideWork = nil
         mouseDownCheckWork?.cancel()
         mouseDownCheckWork = nil
         tapFollowupWork?.cancel()
         tapFollowupWork = nil
-        confirmFocusWork?.cancel()
-        confirmFocusWork = nil
+        focusConfirmation.cancel(displayOnly: displayOnly)
         cancelDoubleTapBurst()
         pendingDoubleTapUpCheck = false
         cancelSecureChecks()

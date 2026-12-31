@@ -15,15 +15,17 @@
 //   - Grapheme clustering: Unicode UAX #29 (Intl.Segmenter implements it);
 //     🙂 is TWO UTF-16 code units and must die together on backspace.
 //   - Draft semantics: docs/PHONE_KEYBOARD_DESIGN.md §7 — append-only deltas
-//     vs clear+retype for edited buffers; realtime keys ride in the SAME
+//     vs suffix correction for edited buffers; realtime keys ride in the SAME
 //     request as pending text (one batch, ordered arrival).
 
 import Foundation
 import JavaScriptCore
 
 private var failures = 0
+private var assertions = 0
 
 private func check(_ cond: Bool, _ msg: String, file: String = #file, line: Int = #line) {
+    assertions += 1
     if !cond {
         fputs("FAIL [\(file):\(line)] \(msg)\n", stderr)
         failures += 1
@@ -127,19 +129,19 @@ struct RemotePageJsTestMain {
         expectTrue(ctx, "JSON.stringify(OPDRemoteCore.chunkText('汉', 2)) === '[\"汉\"]'",
                    "a single oversized char passes through as its own chunk (never dropped)")
 
-        // --- draft semantics: append-only delta vs clear+retype (M12 vectors) ---
+        // --- draft semantics: append-only delta vs suffix correction (M12 vectors) ---
         expectTrue(ctx, """
         (function () {
           var b = OPDRemoteCore.buildTextBatch("ab", "aab");   // insert-at-front edit
-          return b.length === 2 && b[0].type === "clear" && b[1].type === "text" && b[1].text === "aab";
+          return b.length === 2 && b[0].usage === "backspace" && b[1].type === "text" && b[1].text === "ab";
         })()
-        """, "a/b → aab edit sends clear + full retype")
+        """, "a/b → aab edit replaces only the changed suffix")
         expectTrue(ctx, """
         (function () {
           var b = OPDRemoteCore.buildTextBatch("cat", "cot");  // middle-char edit
-          return b.length === 2 && b[0].type === "clear" && b[1].type === "text" && b[1].text === "cot";
+          return b.length === 3 && b[0].usage === "backspace" && b[1].usage === "backspace" && b[2].text === "ot";
         })()
-        """, "cat → cot edit sends clear + full retype")
+        """, "cat → cot edit uses Backspace then suffix text")
         expectTrue(ctx, """
         (function () {
           var b = OPDRemoteCore.buildTextBatch("ab", "abc");
@@ -154,8 +156,8 @@ struct RemotePageJsTestMain {
         """, "fresh session sends the whole buffer as text (no spurious clear)")
         expectTrue(ctx, "OPDRemoteCore.buildTextBatch('ab', 'ab').length === 0",
                    "unchanged buffer sends nothing")
-        expectTrue(ctx, "OPDRemoteCore.buildTextBatch('ab', '').length === 0",
-                   "empty buffer sends nothing")
+        expectTrue(ctx, "OPDRemoteCore.buildTextBatch('ab', '').every(function(e) {return e.usage === 'backspace';}) && OPDRemoteCore.buildTextBatch('ab', '').length === 2",
+                   "empty edited buffer erases the previous draft")
 
         // --- realtime keys ride in the SAME request as pending text ---
         expectTrue(ctx, """
@@ -175,10 +177,10 @@ struct RemotePageJsTestMain {
         expectTrue(ctx, """
         (function () {
           var r = OPDRemoteCore.buildRealtimeBatch("cat", "cot", "enter", false);
-          return r.events.length === 3 && r.events[0].type === "clear"
-                 && r.events[1].text === "cot" && r.events[2].usage === "enter";
+          return r.events.length === 4 && r.events[0].usage === "backspace"
+                 && r.events[1].usage === "backspace" && r.events[2].text === "ot" && r.events[3].usage === "enter";
         })()
-        """, "edited buffer + Enter sends clear + retype + key")
+        """, "edited buffer + Enter sends suffix correction then key")
         expectTrue(ctx, """
         (function () {
           var r = OPDRemoteCore.buildRealtimeBatch("a🙂", "a🙂", "backspace", true);
@@ -335,10 +337,57 @@ struct RemotePageJsTestMain {
         expectTrue(ctx, "OPDRemoteCore.POLL_BACKOFF_MS < 3000",
                    "backoff stays strictly under the pre-M18 3 s poll (index.html)")
 
+
+        // Regression oracle: HID clear RELEASES keys; it does not edit text.
+        // Apply wire events to a target buffer using USB HID Backspace semantics.
+        ctx.evaluateScript("""
+        function applyToTarget(text, events) {
+          events.forEach(function (e) {
+            if (e.type === 'text') text += e.text;
+            if (e.type === 'key' && e.usage === 'backspace')
+              text = OPDRemoteCore.sliceLastGrapheme(text);
+          });
+          return text;
+        }
+        """)
+        expectTrue(ctx, "applyToTarget('cat', OPDRemoteCore.buildTextBatch('cat', 'cot')) === 'cot'",
+                   "editing a draft changes the target text, not only the event shape")
+        expectTrue(ctx, "applyToTarget('cat', OPDRemoteCore.buildTextBatch('cat', '')) === ''",
+                   "deleting the entire draft deletes its target text")
+        expectTrue(ctx, """
+        (function () { var segmenter = Intl.Segmenter; Intl.Segmenter = undefined;
+          try { return OPDRemoteCore.sliceLastGrapheme('a🙂') === 'a'; }
+          finally { Intl.Segmenter = segmenter; }
+        })()
+        """, "UTF-16 fallback never leaves a lone surrogate")
+
+        // Execute the actual inline page with fake DOM/transport boundaries.
+        // Promises settle between evaluateScript calls; requests remain under test control.
+        let html = try! String(contentsOf: jsURL.deletingLastPathComponent().appendingPathComponent("index.html"), encoding: .utf8)
+        let inline = html.components(separatedBy: "<script>")[1].components(separatedBy: "</script>")[0]
+        let root = jsURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let fixture = try! String(contentsOf: root.appendingPathComponent("tests/fixtures/remote_page_dom.js"), encoding: .utf8)
+        func page() -> JSContext {
+            let c = JSContext()!
+            c.exceptionHandler = ctx.exceptionHandler
+            c.evaluateScript(js); c.evaluateScript(fixture); c.evaluateScript(inline)
+            c.evaluateScript("reply('/status', {focus:'A', connected:true, you:'owner', accepted:true, held:false})")
+            return c
+        }
+        let toolbar = page()
+        toolbar.evaluateScript("input('command'); buttons[0].fire('click')")
+        expectTrue(toolbar, "JSON.stringify(wireEvents()[0]) === JSON.stringify([{type:'text',text:'command'},{type:'key',usage:'enter'}])",
+                   "toolbar Enter flushes pending text before the key")
+        let focus = page()
+        focus.evaluateScript("input('a'); runTimer(200); input('ab'); runTimer(200); runTimer(1000)")
+        focus.evaluateScript("reply('/status', {focus:'B', connected:true, you:'owner', accepted:true, held:true})")
+        focus.evaluateScript("reply('/event', {ok:true,events:1})")
+        expectTrue(focus, "wireEvents().length === 1 && elements.pad.value === ''",
+                   "focus change invalidates queued draft before it reaches the wire")
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_page_js_test (40 vectors: wire-cap parity (4096 B / 64 events) + utf8Size + grapheme backspace (UAX #29) + UTF-8 char-boundary chunking (1400 汉 / ASCII / mixed / empty / oversized) + draft-semantics batches (a/b→aab, cat→cot, delta, fresh, noop) + realtime-key batches (Enter-before-debounce, 🙂 backspace in-sync + pre-debounce) + serial queue (FIFO, one-in-flight, cb-then-pump, numbering, failure drain) + lazy batch (send-time build, multi-request AND, empty skip) + keep-alive ping (first-immediate, 24 s quiet, 25 s boundary, overdue, clock-back resync, cadence < server 60 s idle) + long-poll poll-delay (held→0, instant→1 s backoff < 3 s) GREEN)")
+        print("PASS: remote_page_js_test (\(assertions) assertions: wire-cap parity (4096 B / 64 events) + utf8Size + grapheme backspace (UAX #29) + UTF-8 char-boundary chunking (1400 汉 / ASCII / mixed / empty / oversized) + draft-semantics batches (a/b→aab, cat→cot, delta, fresh, noop) + realtime-key batches (Enter-before-debounce, 🙂 backspace in-sync + pre-debounce) + serial queue (FIFO, one-in-flight, cb-then-pump, numbering, failure drain) + lazy batch (send-time build, multi-request AND, empty skip) + keep-alive ping (first-immediate, 24 s quiet, 25 s boundary, overdue, clock-back resync, cadence < server 60 s idle) + long-poll poll-delay (held→0, instant→1 s backoff < 3 s) GREEN)")
     }
 }

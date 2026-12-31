@@ -1511,7 +1511,7 @@ def gate_c_host_unit_test(
                 "remote_page_js_test",
                 [swift_page_js_test],
                 frameworks=["Foundation", "JavaScriptCore"],
-                extra_args=[swift_page_core],
+                extra_args=[swift_page_core, swift_page_core.with_name("index.html"), ROOT / "tests/fixtures/remote_page_dom.js"],
             )
         )
     swift_remote_clipboard = ROOT / "tools/tablet/OPDTouchControl/OPDRemoteClipboard.swift"
@@ -1523,6 +1523,14 @@ def gate_c_host_unit_test(
                 [swift_remote_clipboard, swift_clipboard_test],
             )
         )
+    swift_remote_injector = ROOT / "tools/tablet/OPDTouchControl/OPDRemoteInjector.swift"
+    swift_injector_test = ROOT / "tests/remote_injector_swift_test.swift"
+    if run_macos and swift_injector_test.is_file():
+        jobs.append(lambda: _run_swift(
+            "remote_injector_swift_test",
+            [swift_remote_proto, swift_remote_clipboard, swift_remote_injector, swift_injector_test],
+            frameworks=["Foundation", "AppKit"],
+        ))
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
     swift_test = ROOT / "tests/kbd_engine_swift_test.swift"
     if run_macos and swift_l10n.is_file() and swift_engine.is_file() and swift_test.is_file():

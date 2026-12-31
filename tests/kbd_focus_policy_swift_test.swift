@@ -15,8 +15,10 @@
 import Foundation
 
 private var failures = 0
+private var assertions = 0
 
 private func check(_ cond: Bool, _ msg: String, file: StaticString = #file, line: UInt = #line) {
+    assertions += 1
     if !cond {
         fputs("FAIL [\(file):\(line)]: \(msg)\n", stderr)
         failures += 1
@@ -168,10 +170,21 @@ struct KbdFocusPolicySwiftTest {
         testTrackerAutoPopupOffObservation()
         testTrackerNonEditable()
         testTrackerStateHelpers()
+        var scheduled: [DispatchWorkItem] = []
+        let confirmation = OPDFocusConfirmation(enqueue: { scheduled.append($0) })
+        var notifications = 0
+        confirmation.schedule { notifications += 1 }
+        confirmation.cancel(displayOnly: true)
+        scheduled[0].perform()
+        check(notifications == 1, "same-field suppressed inspection must retain focus confirmation")
+        confirmation.schedule { notifications += 1 }
+        confirmation.cancel()
+        scheduled[1].perform()
+        check(notifications == 1, "stop cancels observation confirmation")
         if failures > 0 {
             fputs("kbd_focus_policy_swift_test: \(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: kbd_focus_policy_swift_test (suppression seam + focus-tracker observation/state machine, M13 decoupling + M17 auto-popup observation GREEN)")
+        print("PASS: kbd_focus_policy_swift_test (\(assertions) assertions: suppression seam + focus-tracker observation/state machine, M13 decoupling + M17 auto-popup observation GREEN)")
     }
 }

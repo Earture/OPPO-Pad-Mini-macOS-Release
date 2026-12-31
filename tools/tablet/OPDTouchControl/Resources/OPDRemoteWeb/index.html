@@ -86,7 +86,7 @@
   var accepted = false;
   var you = "none";       // server truth via /status?owner=: "owner" | "other" | "none"
   var displaced = false;  // another phone holds the keyboard (takeover, §6)
-  var sent = "";            // last text acknowledged by the tablet
+  var draft = { sent: "" };            // last text acknowledged by the tablet
   var draftGen = 0;         // M12: bumped on tablet-field switch — stale in-flight
                             // drafts must not re-seed `sent` after the clear
   var pushTimer = null;
@@ -247,12 +247,11 @@
 
   function pushText() {
     var v = pad.value;
-    if (!v) return;
-    // M12 (audit item 4): append-only deltas vs clear+retype for edited buffers —
+    // M12 (audit item 4): append-only deltas vs suffix correction for edited buffers —
     // the core module decides (same code the Gate C JSC test evaluates).
-    var gen = draftGen;
-    sendLazy(function () { return OPDRemoteCore.buildTextBatch(sent, v); },
-              function (ok) { if (ok && gen === draftGen) sent = v; });
+    var gen = draftGen, mirror = draft;
+    sendLazy(function () { return gen === draftGen ? OPDRemoteCore.buildTextBatch(mirror.sent, v) : []; },
+              function (ok) { if (ok && gen === draftGen) mirror.sent = v; });
   }
 
   pad.addEventListener("input", function (e) {
@@ -265,23 +264,38 @@
   // Real-time key sync — Enter (Return) and Backspace (delete) forward as the
   // tablet's own keys, no separate button click. M12: the batch is built by the
   // core module — pending text flushes in the SAME request (buildTextBatch delta
-  // or clear+retype) with the key LAST, so the key always lands after the text it
+  // or suffix correction) with the key LAST, so the key always lands after the text it
   // terminates/edits (ordered arrival through the serial queue, no cross-request
   // race). Backspace drops the phone buffer by one UAX #29 GRAPHEME (🙂 is two
   // UTF-16 code units and dies together — pre-M12 slice(0,-1) left a lone
   // surrogate); the tablet's own backspace deletes one composed character, so the
   // mirrors stay in step. preventDefault keeps the buffer under our control; IME
   // composition is excluded (the key confirms/edits candidates there).
-  function sendKeyRealtime(usage, sliceBuffer) {
+  function sendKeyRealtime(usage, sliceBuffer, combo) {
     clearTimeout(pushTimer);
-    var gen = draftGen;
-    var holder = { after: null };
+    var gen = draftGen, mirror = draft, before = pad.value;
+    var after = before;
+    if (sliceBuffer && before) {
+      var start = pad.selectionStart, end = pad.selectionEnd;
+      after = start === end
+        ? OPDRemoteCore.sliceLastGrapheme(before.slice(0, start)) + before.slice(end)
+        : before.slice(0, start) + before.slice(end);
+      pad.value = after;
+      var caret = Math.max(0, start - (before.length - after.length));
+      pad.setSelectionRange(caret, caret);
+    } else if (!sliceBuffer) {
+      // Navigation/Return/shortcuts can move the target caret or change its
+      // contents. End this mirror now; later typing belongs to a fresh draft.
+      pad.value = "";
+      draft = {sent: ""};
+    }
     sendLazy(function () {
-        var r = OPDRemoteCore.buildRealtimeBatch(sent, pad.value, usage, sliceBuffer);
-        holder.after = r.after;
-        if (sliceBuffer) pad.value = r.after;   // instant grapheme drop (at send time)
-        return r.events;
-    }, function (ok) { if (ok && gen === draftGen && holder.after !== null) { sent = holder.after; } });
+      if (gen !== draftGen) return [];
+      if (sliceBuffer && before) return OPDRemoteCore.buildTextBatch(mirror.sent, after);
+      var events = OPDRemoteCore.buildTextBatch(mirror.sent, before);
+      events.push(combo ? {type: "combo", mods: [combo], usage: usage} : {type: "key", usage: usage});
+      return events;
+    }, function (ok) { if (ok && gen === draftGen) mirror.sent = after; });
   }
 
   pad.addEventListener("keydown", function (e) {
@@ -300,8 +314,7 @@
       var usage = b.getAttribute("data-key");
       var combo = b.getAttribute("data-combo");
       if (usage === "backspace" && !combo) { sendKeyRealtime("backspace", true); return; }
-      var evt = combo ? { type: "combo", mods: [combo], usage: usage } : { type: "key", usage: usage };
-      send([evt], null);
+      sendKeyRealtime(usage, false, combo);
     });
   });
 
@@ -359,7 +372,7 @@
             clearTimeout(pushTimer);
             draftGen++;
             pad.value = "";
-            sent = "";
+            draft = {sent: ""};
             setStatus("tablet field changed — buffer cleared", "");
           }
           lastFocus = s.focus;

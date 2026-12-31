@@ -269,9 +269,11 @@ final class TouchControlStore: ObservableObject {
         }
         // Phone-as-keyboard (M2): wire server callbacks + load persisted prefs
         // (remoteEnabled's didSet starts the listener when persisted on).
-        remoteServer.onEvents = { [weak self] events in
-            guard let self else { return }
-            self.remoteInjector.execute(OPDRemoteProto.injectionPlans(for: events))
+        // Capture the initialized injector on MainActor; the callback itself
+        // runs on the server queue and returns admission, not a speculative ack.
+        let injector = remoteInjector
+        remoteServer.onEvents = { events in
+            injector.execute(OPDRemoteProto.injectionPlans(for: events))
         }
         remoteServer.onActiveChanged = { [weak self] active in
             guard let self else { return }

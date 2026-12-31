@@ -15,43 +15,32 @@ import AppKit
 
 public final class OPDRemoteInjector {
     private let bridge: OPDTouchBridge
-    private let queue = DispatchQueue(label: "com.opd.remote.injector")
+    private let queue = OPDRemotePlanQueue(limit: OPDRemoteInjector.maxQueuedPlans)
 
     /// M10: bounded backlog cap (see `execute`).
     public static let maxQueuedPlans = 64
-    private var queuedPlans = 0
-    private var droppedBatches = 0
 
     public init(bridge: OPDTouchBridge) {
         self.bridge = bridge
     }
 
-public func execute(_ plans: [OPDRemoteInjectionPlan]) {
-        guard !plans.isEmpty else { return }
-        queue.async {
-            // M10 (audit item 3): bounded backlog. Remote typing is best-effort
-            // real-time input — when the bridge is slow, dropping the incoming
-            // batch beats building an unbounded backlog that types stale text
-            // seconds later (the page keeps its own serial queue, M12).
-            guard self.queuedPlans + plans.count <= Self.maxQueuedPlans else {
-                self.droppedBatches += 1
-                opdKbdPerfLog("[remote-inject] drop queued=\(self.queuedPlans) incoming=\(plans.count) droppedTotal=\(self.droppedBatches)")
-                return
-            }
-            self.queuedPlans += plans.count
-            self.run(plans)
-            self.queuedPlans -= plans.count
+    @discardableResult
+    public func execute(_ plans: [OPDRemoteInjectionPlan]) -> Bool {
+        let accepted = queue.submit(plans) { [weak self] plans, isCurrent in
+            self?.run(plans, isCurrent: isCurrent)
         }
+        if !accepted { opdKbdPerfLog("[remote-inject] capacity rejected incoming=\(plans.count)") }
+        return accepted
     }
 
     /// M10: block until everything already queued has been injected — the store
     /// shutdown path drains the server's `.clear` release before the HID bridge
     /// goes down.
     public func drain() {
-        queue.sync {}
+        queue.drain()
     }
 
-    private func run(_ plans: [OPDRemoteInjectionPlan]) {
+    private func run(_ plans: [OPDRemoteInjectionPlan], isCurrent: () -> Bool) {
         // M14 (audit item 6): remote typing must not clobber the tablet's
         // clipboard. Snapshot it once per batch; after the last text write,
         // restore it only when nobody wrote the pasteboard in between
@@ -62,6 +51,7 @@ public func execute(_ plans: [OPDRemoteInjectionPlan]) {
             dataFor: { t in pb.data(forType: NSPasteboard.PasteboardType(t)) })
         var ourWriteCount = 0
         for plan in plans {
+            guard isCurrent() else { break }
             switch plan {
             case .typeText(let text): ourWriteCount = typeText(text)
             case .keyPress(let mods, let usage): tap(mods: mods, usage: usage)
@@ -84,9 +74,10 @@ public func execute(_ plans: [OPDRemoteInjectionPlan]) {
         let pb = NSPasteboard.general
         pb.clearContents()
         guard pb.setString(text, forType: .string) else { return 0 }
+        let ourWriteCount = pb.changeCount
         tap(mods: 0x08, usage: 0x19) // Cmd+V
         Thread.sleep(forTimeInterval: OPDClipboardPolicy.pasteSettleDelay)
-        return pb.changeCount
+        return ourWriteCount
     }
 
     /// M14: put the captured clipboard back (empty snapshot = clear, restoring

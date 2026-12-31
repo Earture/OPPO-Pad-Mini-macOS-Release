@@ -61,6 +61,68 @@ public enum OPDRemoteInjectionPlan: Equatable, Sendable {
     case clearAll
 }
 
+/// Bounded admission before dispatch, shared with the host tests. A release is
+/// a cancellation barrier: pending old-owner work is discarded, the current
+/// batch stops between plans, and exactly one release runs before new work.
+final class OPDRemotePlanQueue {
+    private let lock = NSLock()
+    private let worker = DispatchQueue(label: "com.opd.remote.injector")
+    private let limit: Int
+    private var pending: [(UInt64, [OPDRemoteInjectionPlan], ([OPDRemoteInjectionPlan], () -> Bool) -> Void)] = []
+    private var waiting = 0
+    private var running = 0
+    private var scheduled = false
+    private var generation: UInt64 = 0
+
+    init(limit: Int) { self.limit = limit }
+
+    @discardableResult
+    func submit(_ plans: [OPDRemoteInjectionPlan], run: @escaping ([OPDRemoteInjectionPlan], () -> Bool) -> Void) -> Bool {
+        guard !plans.isEmpty else { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        if plans == [.clearAll] {
+            generation &+= 1
+            pending.removeAll()
+            waiting = 0
+        } else if plans.count > limit - waiting - running {
+            return false
+        }
+        pending.append((generation, plans, run))
+        waiting += plans.count
+        if !scheduled {
+            scheduled = true
+            worker.async { self.pump() }
+        }
+        return true
+    }
+
+    private func pump() {
+        while true {
+            lock.lock()
+            guard !pending.isEmpty else {
+                scheduled = false
+                lock.unlock()
+                return
+            }
+            let (gen, plans, run) = pending.removeFirst()
+            waiting -= plans.count
+            running = plans.count
+            lock.unlock()
+            run(plans, {
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                return self.generation == gen
+            })
+            lock.lock()
+            running = 0
+            lock.unlock()
+        }
+    }
+
+    func drain() { worker.sync {} }
+}
+
 // MARK: - Protocol
 
 public enum OPDRemoteProto {
