@@ -6011,11 +6011,10 @@ extern "C" void opd2515_audio_tune_rest(uint32_t on) {
 // The system goes to sleep (1): stop the graphs now, also under a client that did not stop. It is back (0): start them again for who needs them.
 // Only the worker can say that all is down: while it opens the chain, nothing seems to run either.
 extern "C" int opd2515_audio_sleep(int sleeping) {
-<<<<<<< HEAD
-    if (sleeping) (void)gSmartPaBootFence.cancel();
-=======
-    if (sleeping) __atomic_store_n(&gSoundQuiet, 0u, __ATOMIC_RELEASE);
->>>>>>> 72614ae (fix(audio): the microphone and the speakers no longer run for nobody)
+    if (sleeping) {
+        (void)gSmartPaBootFence.cancel();
+        __atomic_store_n(&gSoundQuiet, 0u, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&gSoundSleep, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
     if (!gSoundReady) return 0;
     if (sleeping) opd2515_mic_clocks_off();
@@ -6023,12 +6022,7 @@ extern "C" int opd2515_audio_sleep(int sleeping) {
     wakeWorker(kEvCmd);
     if (!sleeping) return 0;
     for (uint32_t ms = 0; ms < 4000u; ms += 10u) {
-<<<<<<< HEAD
-        if (!gSmartPaBootFence.busy() &&
-            opd2515_rproc::SoundRest::quiet(static_cast<uint32_t>(opd2515_mic_state()), isAudioRunning())) return 0;
-=======
-        if (__atomic_load_n(&gSoundQuiet, __ATOMIC_ACQUIRE) != 0u) return 0;
->>>>>>> 72614ae (fix(audio): the microphone and the speakers no longer run for nobody)
+        if (!gSmartPaBootFence.busy() && __atomic_load_n(&gSoundQuiet, __ATOMIC_ACQUIRE) != 0u) return 0;
         IOSleep(10);
     }
     return -60;
