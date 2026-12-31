@@ -47,14 +47,17 @@ VIDEO_FW_PINS = ROOT / "board/opd2515/configs/video-firmware.pins"
 SENSORS_REG_PINS = ROOT / "board/opd2515/configs/sensors-registry.pins"
 HOST_TEST_CPP = ROOT / "tests/wifi_host_test.cpp"
 WIFI_TXPOWER_HOST_TEST_CPP = ROOT / "tests/wifi_txpower_host_test.cpp"
+WIFI_RATE_HOST_TEST_CPP = ROOT / "tests/wifi_rate_host_test.cpp"
 WIFI_KEYS_HOST_TEST_CPP = ROOT / "tests/wifi_keys_host_test.cpp"
 WIFI_AP_HOST_TEST_CPP = ROOT / "tests/wifi_ap_host_test.cpp"
 HOTSPOT_HOST_TEST_CPP = ROOT / "tests/hotspot_host_test.cpp"
+WIFI_FOLLOW_HOST_TEST_CPP = ROOT / "tests/wifi_follow_host_test.cpp"
 BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
 VIDEO_HOST_TEST_CPP = ROOT / "tests/video_host_test.cpp"
 VT_HIDDEN_HOST_TEST_CPP = ROOT / "tests/vt_hidden_host_test.cpp"
+TOUCH_LINE_HOST_TEST_CPP = ROOT / "tests/touch_line_host_test.cpp"
 TOUCH_HOST_TEST_CPP = ROOT / "tests/touch_host_test.cpp"
 TOUCH_EVAL_BENCH_CPP = ROOT / "tests/touch_eval_bench.cpp"
 KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
@@ -97,9 +100,11 @@ FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
 CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_AF_HOST_TEST_CPP = ROOT / "tests/camera_af_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
+CAMERA_HD_HOST_TEST_CPP = ROOT / "tests/camera_hd_host_test.cpp"
 CAMERA_USE_HOST_TEST_CPP = ROOT / "tests/camera_use_host_test.cpp"
 CAMERA_CSID_HOST_TEST_CPP = ROOT / "tests/camera_csid_host_test.cpp"
 CAMERA_FORMAT_LIST_HOST_TEST_CPP = ROOT / "tests/camera_format_list_host_test.cpp"
+OPD_CHIME_HOST_TEST_CPP = ROOT / "tests/opd_chime_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 GPU_JOBS_HOST_TEST_CPP = ROOT / "tests/gpu_jobs_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
@@ -886,14 +891,17 @@ def gate_c_host_unit_test(
     cpp_suites = [
         ("wifi_host_test", HOST_TEST_CPP),
         ("wifi_txpower_host_test", WIFI_TXPOWER_HOST_TEST_CPP),
+        ("wifi_rate_host_test", WIFI_RATE_HOST_TEST_CPP),
         ("wifi_keys_host_test", WIFI_KEYS_HOST_TEST_CPP),
         ("wifi_ap_host_test", WIFI_AP_HOST_TEST_CPP),
         ("hotspot_host_test", HOTSPOT_HOST_TEST_CPP),
+        ("wifi_follow_host_test", WIFI_FOLLOW_HOST_TEST_CPP),
         ("bt_host_test", BT_HOST_TEST_CPP),
         ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),
         ("power_host_test", POWER_HOST_TEST_CPP),
         ("video_host_test", VIDEO_HOST_TEST_CPP),
         ("vt_hidden_host_test", VT_HIDDEN_HOST_TEST_CPP),
+        ("touch_line_host_test", TOUCH_LINE_HOST_TEST_CPP),
         ("touch_host_test", TOUCH_HOST_TEST_CPP),
         ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
         ("kbd_host_test", KBD_HOST_TEST_CPP),
@@ -902,6 +910,7 @@ def gate_c_host_unit_test(
         ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
         ("battery_host_test", BATTERY_HOST_TEST_CPP),
         ("sleep_plan_host_test", SLEEP_PLAN_HOST_TEST_CPP),
+        ("opd_chime_host_test", OPD_CHIME_HOST_TEST_CPP),
         ("sleep_guard_host_test", SLEEP_GUARD_HOST_TEST_CPP),
         ("disp_gate_host_test", DISP_GATE_HOST_TEST_CPP),
         ("aod_host_test", AOD_HOST_TEST_CPP),
@@ -948,6 +957,7 @@ def gate_c_host_unit_test(
         ("camera_host_test", CAMERA_HOST_TEST_CPP),
         ("camera_af_host_test", CAMERA_AF_HOST_TEST_CPP),
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
+        ("camera_hd_host_test", CAMERA_HD_HOST_TEST_CPP),
         ("camera_use_host_test", CAMERA_USE_HOST_TEST_CPP),
         ("camera_csid_host_test", CAMERA_CSID_HOST_TEST_CPP),
         ("camera_format_list_host_test", CAMERA_FORMAT_LIST_HOST_TEST_CPP),
@@ -1966,7 +1976,11 @@ def gate_c_host_unit_test(
             "docs/BUILD_FROM_SOURCE.md", "THIRD_PARTY_NOTICES.md",
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),
+        ("test_wifi_link_numbers", "tests/test_wifi_link_numbers.py", [
+            "board/opd2515/package/Opd2515Wifi.cpp", "board/opd2515/package/Opd2515WifiNet.cpp", "board/opd2515/package/Opd2515Stage6.cpp",
+        ]),
         ("test_wifi_body_limits", "tests/test_wifi_body_limits.py", ["board/opd2515/package/Opd2515Wifi.cpp"]),
+        ("test_wifi_follow_wiring", "tests/test_wifi_follow_wiring.py", ["board/opd2515/package/Opd2515Wifi.cpp"]),
         ("test_companion_freshness", "tests/test_companion_freshness.py", [
             "scripts/companion_freshness.py",
             "scripts/package_companions.sh",
@@ -1980,6 +1994,13 @@ def gate_c_host_unit_test(
             "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
         ]),
         ("test_sensor_listener_waits", "tests/test_sensor_listener_waits.py", ["board/opd2515/package/Opd2515Sensors.cpp"]),
+        ("test_opd_early", "tests/test_opd_early.py", [
+            "tools/tablet/opd-early/opd-early.sh",
+            "tools/tablet/opd-early/install.sh",
+            "tools/tablet/opd-early/org.unixnu.opd-early.plist",
+            "tools/tablet/OPDTouchControl/org.unixnu.opd-touch-ui.plist",
+            "tools/tablet/OPDPenBridge/org.unixnu.opd-pen-bridge.plist",
+        ]),
         ("test_codesign_identity", "tests/test_codesign_identity.py", [
             "scripts/codesign_identity.sh",
             "tools/tablet/OPDTouchControl/build_and_install.sh",
@@ -2038,6 +2059,7 @@ def gate_c_host_unit_test(
             "board/opd2515/scripts/make-opd2515-ram-data-seed.py",
         ]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_bt_refuse_wiring", "tests/test_bt_refuse_wiring.py", ["board/opd2515/package/Opd2515Bluetooth.c"]),
         ("test_diag_airdrop", "tests/test_diag_airdrop.py", ["scripts/diag_airdrop.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
