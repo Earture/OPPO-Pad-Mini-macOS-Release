@@ -2679,6 +2679,7 @@ extern "C" int opd2515_power_mode_set(uint32_t mode) {
 }
 
 extern "C" volatile uint32_t opd2515_touch_tap_wake, opd2515_touch_dark_sleep;  // Opd2515TouchProbe.cpp
+extern "C" void opd2515_flash_torch_dark(uint32_t on);  // Opd2515Flash.cpp
 extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
@@ -2761,6 +2762,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "sound.rest", 1u,    1u,     nullptr,       opd2515_audio_tune_rest },   // 1 = the sound chain is off while nobody plays or records, 0 (default) = always on
     { "power.macos", 1u,   1u,     nullptr,       opd2515_power_report_set },   // 1 (default) = powermetrics can read the clocks, 0 = not (Opd2515PowerReport.cpp)
     { "thermal.macos", 1u, 1u,     nullptr,       opd2515_thermal_mac_set },   // 1 = macOS and its programs learn how hot the tablet is, 0 (default) = off
+    { "torch.dark", 1u,    1u,     nullptr,       opd2515_flash_torch_dark },   // 1 = the torch stays on when the screen goes dark, 0 (default) = off
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {

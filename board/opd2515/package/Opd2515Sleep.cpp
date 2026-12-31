@@ -84,6 +84,8 @@ int opd2515_battery_asleep_look(uint32_t microvolts, uint32_t ms);
 int opd2515_fastchg_sleep(int on);
 int opd2515_fastchg_plug_out(void);
 void opd2515_dpu_set_panel_sleep(int sleep);
+void opd2515_flash_put_out(const char *why);  // Opd2515Flash.cpp
+void opd2515_flash_last_core_off(void);
 int opd2515_dpu_power_save(void);
 int opd2515_dpu_power_back(void);
 uint32_t opd2515_dpu_rest_state(void);        // bit 0 the panel sleeps, bit 1 the display is stored and off
@@ -378,6 +380,7 @@ void prepare(void) {
     gPollSays = 0;
     gPollNo = 0u;
     gDrain = Drain();
+    opd2515_flash_last_core_off();   // lit after goDown(), by a sleep that was called off half way
     gGpuRc = opd2515_gpu_sleep_vote();
     gAlarmRc = gAlarmS ? opd2515_pmic_alarm(gAlarmS) : 1;
     const bool rest = othersRest();
@@ -581,6 +584,7 @@ void goDown(void) {
     gCut = 0u;
     gDepthNow = gDepth;
     gEntriesBefore = armcpu_sleep_stats.entries;
+    opd2515_flash_put_out("sleep");
     gVideoRc = gVideoRest == 0u ? 1 : gVideoRest == 2u ? -1 : opd2515_video_sleep(1);
     opd2515_aod_before_sleep();
     gDispRc[0] = gDispOff && gDepthNow == 3u ? opd2515_dpu_power_save() : 1;
