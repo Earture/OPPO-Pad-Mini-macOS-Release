@@ -11,6 +11,7 @@ import Foundation
 enum OPDTuneKey: String, CaseIterable {
     case cpuMaxMiddle = "cpu.max0", cpuMaxPrime = "cpu.max1", cpuMin = "cpu.min", cpuHold = "cpu.hold", cpuHoldMs = "cpu.holdms"
     case cpuWall = "cpu.wall", cpuTemp = "cpu.temp", cpuOff = "cpu.off", cpuAhead = "cpu.ahead", caseMore = "case.more", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid", cpuDark = "cpu.dark"
+    case batteryEmpty = "battery.empty"
     case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuMemory = "gpu.mem", memoryAuto = "memory.auto", memoryHigh = "memory.high"
     case sensorsSystem = "sensors.macos", touchWake = "touch.wake", dispPromotion = "disp.promotion"
     case wifiFollow = "wifi.follow"
@@ -35,6 +36,7 @@ enum OPDTuneKey: String, CaseIterable {
         case .cpuWall: return 0...OPDTunePolicy.wallMaxC
         case .cpuTemp: return 0...101
         case .cpuOff: return 0...125
+        case .batteryEmpty: return 0...1
         case .caseMore: return 0...5
         case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem, .clock12, .clockChinese, .screenAodSleep, .wifiFollow: return 0...1
         case .dispPromotion: return 0...4
