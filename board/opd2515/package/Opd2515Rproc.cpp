@@ -3734,37 +3734,55 @@ void runTfaSingleOp(bool isWrite) {
 }
 
 bool gAmpsFromCnt = false;   // the amplifiers hold the closed loop's registers (another format): runTfaInit() before the open loop
+volatile uint32_t gTfaDisplayRot = 0u; // display rotation 0..3 (x 90 deg) from opd2515_rproc_notify_display_rotation
+opd2515_tfa9866::SlotsState gTfaSlots; // open loop slots; rproc worker only
+extern volatile uint32_t gSoundSleep;  // the system sleeps (defined with the sound rest below)
 
 void runTfaInit() {
     gAmpsFromCnt = false;
+    bool slotsOk = true;   // both amplifiers answered as TFA9866 and read back the 0x20 and 0x21 they were given
+    const uint32_t rot = __atomic_load_n(&gTfaDisplayRot, __ATOMIC_ACQUIRE);
+    const bool swapped = opd2515_tfa9866::slotsSwappedForDisplayRotation(rot);
     sm8845_usbcon_printf("\r\n[rproc] === TFA98xx@34/35 Safe Auto-Detect Init (left PWDN + MUTED) ===\r\n");
     BbI2c bus;
     if (!bus.begin()) { sm8845_usbcon_printf("[rproc] tfa init: bus not idle\r\n"); bus.end(); return; }
+    gTfaSlots = opd2515_tfa9866::SlotsState{};
     static const uint8_t kAddrs[2] = { 0x34u, 0x35u };
     for (unsigned idx = 0; idx < 2u; ++idx) {
         uint8_t a = kAddrs[idx];
         int32_t rev = bus.read16(a, 0x03u);
         if (rev < 0) {
             sm8845_usbcon_printf("[rproc]   0x%02x: NO ANSWER\r\n", a);
+            slotsOk = false;
             continue;
         }
         gTfaRev[idx] = static_cast<uint16_t>(rev);
+        slotsOk = slotsOk && rev == opd2515_tfa9866::kChipRev9866;
         if (rev == opd2515_tfa9866::kChipRev9866) {
             // Pure TFA9866 (0xf3==0x0000, verified on OPD2515 Boot #60 & Issue #105):
             // Soft-reset preserves factory TFA9866 OTP (AUD 0x02=0x0008 48kHz, 0x5f=0x00c0, 0x76=0xf000).
             // Configure 32fs (1.536 MHz) 2-slot 16-bit I2S with per-amp L/R play slot:
             //   0x34 (Left)  -> 0x21 = 0x0007 (Slot 0)
             //   0x35 (Right) -> 0x21 = 0x0107 (Slot 1)
+            // At display rotations 90 and 180 the two amplifiers exchange slots (slotsSwappedForDisplayRotation).
             opd2515_tfa9866::Tfa9866TdmConfig tdm{};
-            if (!opd2515_tfa9866::tdmConfigForAddr(a, &tdm)) {
+            if (!opd2515_tfa9866::tdmConfigForAddr(a, swapped, &tdm)) {
                 sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 unmapped I2C addr (skipped)\r\n", a);
+                slotsOk = false;
                 continue;
             }
             bus.write16(a, opd2515_tfa9866::kRegControl0, 0x0002u); // soft reset (restores 0xf261 PWDN=1 + factory OTP)
             IODelay(2000);
-            bus.write16(a, opd2515_tfa9866::kRegTdm0, tdm.reg20); // 32fs (1.536 MHz), 16-bit slots, 2 slots, TDMEN=1
-            bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21); // slot this amplifier plays
-            bus.write16(a, opd2515_tfa9866::kRegTdm2, tdm.reg22); // slot it would send on (sending is off)
+            bool wrote = bus.write16(a, opd2515_tfa9866::kRegTdm0, tdm.reg20); // 32fs (1.536 MHz), 16-bit slots, 2 slots, TDMEN=1
+            wrote = bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21) && wrote; // slot this amplifier plays
+            wrote = bus.write16(a, opd2515_tfa9866::kRegTdm2, tdm.reg22) && wrote; // slot it would send on (sending is off)
+            const int32_t rb20 = bus.read16(a, opd2515_tfa9866::kRegTdm0);
+            const int32_t rb21 = bus.read16(a, opd2515_tfa9866::kRegTdm1);
+            const uint16_t play = opd2515_tfa9866::kTdm1PlayMask;
+            gTfaSlots.amp[idx] = true;
+            if (!wrote || rb20 != tdm.reg20 || rb21 < 0 || (static_cast<uint16_t>(rb21) & play) != (tdm.reg21 & play)) {
+                slotsOk = false;
+            }
             bus.write16(a, opd2515_tfa9866::kRegStatus0, 0xffffu); // clear latched status flags
             bus.write16(a, opd2515_tfa9866::kRegIntClear, 0xffffu); // clear latched interrupts
             sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 (REV=0x%04x) initialized (32fs 16b I2S, tdm21=0x%04x slot=%u, PWDN)\r\n",
@@ -3787,7 +3805,77 @@ void runTfaInit() {
                                  a, rev & 0xffff);
         }
     }
+    gTfaSlots.ready = gTfaSlots.amp[0] || gTfaSlots.amp[1];
+    gTfaSlots.applied = slotsOk ? (swapped ? 1 : 0) : -1;
     bus.end();
+}
+
+// Sets the slot one TFA9866 plays (0x21 [11:8], 0x22 [3:0]) and checks 0x21 in the read-back; two tries.
+bool tfaSetSlot(BbI2c &bus, uint8_t a, bool swapped) {
+    opd2515_tfa9866::Tfa9866TdmConfig tdm{};
+    if (!opd2515_tfa9866::tdmConfigForAddr(a, swapped, &tdm)) return false;
+    for (int tries = 0; tries < 2; ++tries) {
+        if (!bus.update16(a, opd2515_tfa9866::kRegTdm1, opd2515_tfa9866::kTdm1PlayMask, tdm.reg21) ||
+            !bus.update16(a, opd2515_tfa9866::kRegTdm2, opd2515_tfa9866::kTdm2SlotMask, tdm.reg22)) continue;
+        const int32_t rb = bus.read16(a, opd2515_tfa9866::kRegTdm1);
+        const uint16_t mask = opd2515_tfa9866::kTdm1PlayMask;
+        if (rb >= 0 && (static_cast<uint16_t>(rb) & mask) == (tdm.reg21 & mask)) return true;
+    }
+    return false;
+}
+
+// Moves the open loop's amplifiers to the slots of the present display rotation; playback goes on. The closed loop
+// keeps the container's registers and turns the channels in the DSP instead (tfaApplyRotation).
+// Runs on every pass of the rproc loop and returns at once unless slotsNeedWrite(); a failed attempt is retried later.
+// If an amplifier fails, both go back to the slots they had, so they never play the same slot.
+__attribute__((noinline))
+void runTfaSlots() {
+    const uint32_t rot = __atomic_load_n(&gTfaDisplayRot, __ATOMIC_ACQUIRE);
+    const uint64_t now = rprocNowMs();
+    const bool sleeping = __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) != 0u;
+    if (!opd2515_tfa9866::slotsNeedWrite(gTfaSlots, gAmpsFromCnt, sleeping, rot, now)) return;
+    const bool swapped = opd2515_tfa9866::slotsSwappedForDisplayRotation(rot);
+    static const uint8_t kAddrs[2] = { opd2515_tfa9866::kLeftAddr, opd2515_tfa9866::kRightAddr };
+    BbI2c bus;
+    if (!bus.begin()) {
+        bus.end();
+        opd2515_tfa9866::slotsAttempted(gTfaSlots, rot, false, gTfaSlots.applied, now);
+        sm8845_usbcon_printf("[rproc] tfa slots: bus not idle, again in %llu ms\r\n",
+                             static_cast<unsigned long long>(gTfaSlots.retryAtMs - now));
+        return;
+    }
+    const int prevApplied = gTfaSlots.applied;
+    bool ok = true;
+    for (unsigned idx = 0; idx < 2u; ++idx) {
+        if (gTfaSlots.amp[idx] && !tfaSetSlot(bus, kAddrs[idx], swapped)) ok = false;
+    }
+    bool back = false;
+    if (!ok && prevApplied >= 0) {
+        back = true;
+        const bool prevSwapped = prevApplied != 0;
+        for (unsigned idx = 0; idx < 2u; ++idx) {
+            if (gTfaSlots.amp[idx] && !tfaSetSlot(bus, kAddrs[idx], prevSwapped)) back = false;
+        }
+    }
+    opd2515_tfa9866::slotsAttempted(gTfaSlots, rot, ok, back ? prevApplied : -1, now);
+    int32_t tdm21[2] = { -1, -1 };
+    for (unsigned idx = 0; idx < 2u; ++idx) {
+        if (gTfaSlots.amp[idx]) tdm21[idx] = bus.read16(kAddrs[idx], opd2515_tfa9866::kRegTdm1);
+    }
+    bus.end();
+    const char *res = ok ? "applied" : (back ? "FAILED, previous slots kept" : "FAILED, slots unknown");
+    sm8845_usbcon_printf("[rproc] tfa slots: rot=%udeg swap=%u %s\r\n", rot * 90u, swapped ? 1u : 0u, res);
+    for (unsigned idx = 0; idx < 2u; ++idx) {
+        if (gTfaSlots.amp[idx] && tdm21[idx] >= 0) {
+            sm8845_usbcon_printf("[rproc]   0x%02x: tdm21=0x%04x\r\n", kAddrs[idx], static_cast<unsigned>(tdm21[idx]));
+        } else if (gTfaSlots.amp[idx]) {
+            sm8845_usbcon_printf("[rproc]   0x%02x: tdm21 read failed\r\n", kAddrs[idx]);
+        }
+    }
+    if (!ok) {
+        sm8845_usbcon_printf("[rproc] tfa slots: again in %llu ms\r\n",
+                             static_cast<unsigned long long>(gTfaSlots.retryAtMs - now));
+    }
 }
 
 void runTfaPower(bool up) {
@@ -4453,6 +4541,7 @@ void runTfaS2Start() {
 
         // 9. Program both TFA9866 amps (0x34/0x35) with full tfa98xx.cnt bitfields (64fs, 32-bit, VI TX ON) & power up
         gAmpsFromCnt = true;
+        opd2515_tfa9866::slotsAsleep(gTfaSlots);
         if (!tfaProgramAmpsFromCnt(cntBuf, cntLen, true)) goto rollback;
 
         // 10. Open + Config + Prepare + Start Playback FE (WR_SHMEM 16b -> PCM_DEC -> PCM_CNV 24b Q27 -> TFA_RX)
@@ -4777,6 +4866,7 @@ void registerSmartPaSysctls() {
 }
 
 void runTfaResetOp() {
+    gTfaSlots = opd2515_tfa9866::SlotsState{};   // only a new runTfaInit() writes slots again
     uint32_t lvl = __atomic_load_n(&gTfaArgVal, __ATOMIC_ACQUIRE) ? 1u : 0u;
     static const uint32_t kGpios[2] = { 129u, 164u };
     for (uint32_t gpio : kGpios) {
@@ -4839,6 +4929,7 @@ void soundRestTick() {   // worker thread only, like every other change of the g
         opd2515_mic_want(1);
         break;
     case SoundStep::StopPlay:
+        opd2515_tfa9866::slotsAsleep(gTfaSlots);
         runTfaPower(false);
         audioGraphsDown(true);
         break;
@@ -4846,6 +4937,7 @@ void soundRestTick() {   // worker thread only, like every other change of the g
         if (rprocNowMs() < gSoundRetryMs) break;
         if (runAudioStart()) {
             if (gAmpsFromCnt) runTfaInit();   // a sleep ends the closed loop
+            else opd2515_tfa9866::slotsAwake(gTfaSlots);
             runTfaPower(true);
         } else {
             gSoundRetryMs = rprocNowMs() + 5000u;
@@ -4972,6 +5064,7 @@ void rprocThread(void *, wait_result_t) {
         case kCmdTfaS2Cmd:      runTfaS2CmdProbe(); break;
         default: break;
         }
+        runTfaSlots();
 
         if (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
             audioPumpTick();
@@ -6155,6 +6248,13 @@ extern "C" void opd2515_rproc_notify_orientation(int32_t orient) {
     if (__atomic_load_n(&gTfaS2.overrideOrientPacked, __ATOMIC_ACQUIRE) != 0u) return;
     if (gTfaS2.rotApplied && gTfaS2.appliedOrient == orient) return;
     if (enqueueCmd(kCmdTfaS2Rot)) wakeWorker(kEvCmd);
+}
+
+// The rproc loop compares the rotation with the slots the amplifiers hold on every pass (runTfaSlots), so a change
+// cannot be dropped like a command in the bounded ring; the wake-up only makes it prompt.
+extern "C" void opd2515_rproc_notify_display_rotation(uint32_t rot) {
+    if (__atomic_exchange_n(&gTfaDisplayRot, rot & 3u, __ATOMIC_ACQ_REL) == (rot & 3u)) return;
+    wakeWorker(kEvCmd);
 }
 
 extern "C" void opd2515_rproc_init(void) {

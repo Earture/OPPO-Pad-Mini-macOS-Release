@@ -108,6 +108,10 @@ void opd2515_rproc_dp_audio_get_stats(uint32_t *out_state, uint64_t *out_sent, u
 // Smart PA live orientation hook (called by Opd2515Sensors publishOrient with macOS 0..3 orient)
 void opd2515_rproc_notify_orientation(int32_t orient);
 
+// Open-loop speaker channels follow the display rotation 0..3 (called by Opd2515TouchHid when it changes); the closed
+// loop follows opd2515_rproc_notify_orientation
+void opd2515_rproc_notify_display_rotation(uint32_t rot);
+
 #ifdef __cplusplus
 }
 #endif
