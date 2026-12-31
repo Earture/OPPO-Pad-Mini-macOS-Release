@@ -62,13 +62,32 @@ public final class OPDRemoteInjector {
                         dataFor: { pb.data(forType: NSPasteboard.PasteboardType($0)) })
                 }
                 ourWriteCount = typeText(text)
-            case .keyPress(let mods, let usage): tap(mods: mods, usage: usage)
-            case .clearAll: _ = bridge.clearAllKeys()
+            case .keyPress(let mods, let usage):
+                // M21 (Issue 1): a key/chord in the SAME batch as typed text
+                // (the page's ⌘V rides behind pending text, M12) must see the
+                // USER's clipboard, not the borrowed typed text — restore first
+                // (the paste settle is already paid inside typeText). The
+                // changeCount guard makes this idempotent: the end-of-batch
+                // restore sees a newer count and skips.
+                restoreIfBorrowed(snapshot, ourWriteCount: ourWriteCount, into: pb)
+                tap(mods: mods, usage: usage)
+            case .clearAll:
+                restoreIfBorrowed(snapshot, ourWriteCount: ourWriteCount, into: pb)
+                _ = bridge.clearAllKeys()
             }
         }
         if OPDClipboardPolicy.shouldRestore(ourWriteCount: ourWriteCount, afterCount: pb.changeCount) {
             // M16: the paste already settled inside typeText (see
             // OPDClipboardPolicy.pasteSettleDelay) — restore straight away.
+            restore(snapshot, into: pb)
+        }
+    }
+
+    /// M21 (Issue 1): put the user's clipboard back before a non-text plan runs.
+    /// Guarded by the same changeCount contract as the end-of-batch restore —
+    /// a no-op when nothing was written or a newer copy already won.
+    private func restoreIfBorrowed(_ snapshot: OPDClipboardSnapshot, ourWriteCount: Int, into pb: NSPasteboard) {
+        if OPDClipboardPolicy.shouldRestore(ourWriteCount: ourWriteCount, afterCount: pb.changeCount) {
             restore(snapshot, into: pb)
         }
     }

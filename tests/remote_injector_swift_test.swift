@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Compile the production injector; only the OS pasteboard/HID boundaries are fakes.
-// Oracles: changeCount ownership contract and the advertised 64-plan capacity.
+// Oracles: changeCount ownership contract, the advertised 64-plan capacity, and
+// M21 same-batch ordering (a ⌘V riding behind pending text must paste the
+// typed text first, then the USER's clipboard — live repro: "QW"+⌘V pasted
+// "QW" twice because the restore ran only after the whole batch).
 import Foundation
 
 final class NSPasteboard {
@@ -60,6 +63,21 @@ func opdKbdPerfLog(_ message: String) {}
         check(pb.data(forType: .string) == Data("B".utf8),
               "a newer copy between text plans becomes the restoration snapshot")
         bridge.onKey = nil
+
+        // M21 (Issue 1): pending text + ⌘V in the SAME batch — the page's
+        // realtime keys ride behind pending text (M12), so a Cmd+V right
+        // after typing used to paste the borrowed typed text TWICE (the
+        // restore ran only after the whole batch). Each tap records what the
+        // target app pastes at tap time.
+        pb.clearContents(); pb.setString("ZZMARK", forType: .string)
+        var pasted: [String] = []
+        bridge.onKey = {
+            if let d = pb.data(forType: .string) { pasted.append(String(data: d, encoding: .utf8) ?? "") }
+        }
+        injector.execute([.typeText("QW"), .keyPress(mods: 0x08, usage: 0x19)])
+        injector.drain()
+        check(pasted == ["QW", "ZZMARK"],
+              "⌘V after typed text pastes the typed text first, then the user's clipboard (no double paste)")
         let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
         let base = bridge.taps
         bridge.onKey = {

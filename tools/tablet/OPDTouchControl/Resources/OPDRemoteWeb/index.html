@@ -160,6 +160,12 @@
           tokenCard.classList.add("hidden");
           if (events[0] && events[0].type === "hello") {
             // Pairing accepted → this session holds the keyboard now (no poll wait).
+            // The document may have been edited by another session while this
+            // page was out of the loop (idle takeover — no 409 was seen), so
+            // the acked mirror is stale: drop it so later deletions compute
+            // against fresh semantics (M21, live repro: A "aa" → B "bb" →
+            // A re-pair → A's backspace ate B's "b").
+            clearDraft();
             displaced = false;
             you = "owner";
             refreshUI();
@@ -183,7 +189,11 @@
           done(false);
         } else if (r.status === 409) {
           // Displaced by another phone (takeover, §6): lock the pad, offer
-          // one-tap re-pair with the stored token.
+          // one-tap re-pair with the stored token. The acked mirror is stale
+          // the moment another session owns the keyboard — drop it so later
+          // deletions never erase the other phone's freshly typed text
+          // (M21, same precedent as the field-switch clear above).
+          clearDraft();
           displaced = true;
           you = "other";
           refreshUI();

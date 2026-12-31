@@ -407,10 +407,37 @@ struct RemotePageJsTestMain {
         mode.evaluateScript("timers.filter(function(t) {return t.fn && t.delay===200;}).forEach(function(t) {var f=t.fn;t.fn=null;f();})")
         expectTrue(mode, "wireEvents().length === 1 && wireEvents()[0][0].type === 'local'",
                    "Tablet mode cancels a pending text debounce")
+
+        // M21 (Issue 2): takeover/re-pair must drop the stale acked mirror —
+        // a stale `sent` made later deletions erase the OTHER phone's freshly
+        // typed text. Live repro: A "aa" → B takes over "bb" → A re-pairs →
+        // A's backspace ate B's "b"; an edited buffer erases 2 chars (B's
+        // "bb"). After the reset, typing appends (fresh-session semantics).
+        let displaced = page()
+        displaced.evaluateScript("input('aa'); runTimer(200)")
+        displaced.evaluateScript("reply('/event', {ok:true,events:1})")          // sent="aa"
+        displaced.evaluateScript("input('ab'); runTimer(200)")                   // A keeps typing → 409
+        displaced.evaluateScript("reply('/event', {error:'owner_taken'}, 409)")
+        displaced.evaluateScript("elements.token.value = 'ABCD23'; elements.tokenBtn.fire('click')")
+        displaced.evaluateScript("reply('/event', {ok:true,events:1})")          // re-pair hello 200
+        displaced.evaluateScript("input('cc'); runTimer(200)")
+        displaced.evaluateScript("reply('/event', {ok:true,events:1})")
+        expectTrue(displaced, "JSON.stringify(wireEvents()[3]) === JSON.stringify([{type:'text',text:'cc'}])",
+                   "M21: 409 owner_taken + re-pair resets the mirror — later typing appends, never erases the other phone's text")
+
+        let rep = page()
+        rep.evaluateScript("input('aa'); runTimer(200)")
+        rep.evaluateScript("reply('/event', {ok:true,events:1})")                // sent="aa"
+        rep.evaluateScript("elements.token.value = 'ABCD23'; elements.tokenBtn.fire('click')")
+        rep.evaluateScript("reply('/event', {ok:true,events:1})")                // hello 200 (idle takeover — no 409 seen)
+        rep.evaluateScript("input('cc'); runTimer(200)")
+        rep.evaluateScript("reply('/event', {ok:true,events:1})")
+        expectTrue(rep, "JSON.stringify(wireEvents()[2]) === JSON.stringify([{type:'text',text:'cc'}])",
+                   "M21: re-pair after an idle takeover resets the mirror (fresh-session append)")
         if failures > 0 {
             fputs("\(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: remote_page_js_test (\(assertions) assertions: wire-cap parity (4096 B / 64 events) + utf8Size + grapheme backspace (UAX #29) + UTF-8 char-boundary chunking (1400 汉 / ASCII / mixed / empty / oversized) + draft-semantics batches (a/b→aab, cat→cot, delta, fresh, noop) + realtime-key batches (Enter-before-debounce, 🙂 backspace in-sync + pre-debounce) + serial queue (FIFO, one-in-flight, cb-then-pump, numbering, failure drain) + lazy batch (send-time build, multi-request AND, empty skip) + keep-alive ping (first-immediate, 24 s quiet, 25 s boundary, overdue, clock-back resync, cadence < server 60 s idle) + long-poll poll-delay (held→0, instant→1 s backoff < 3 s) GREEN)")
+        print("PASS: remote_page_js_test (\(assertions) assertions: wire-cap parity (4096 B / 64 events) + utf8Size + grapheme backspace (UAX #29) + UTF-8 char-boundary chunking (1400 汉 / ASCII / mixed / empty / oversized) + draft-semantics batches (a/b→aab, cat→cot, delta, fresh, noop) + realtime-key batches (Enter-before-debounce, 🙂 backspace in-sync + pre-debounce) + serial queue (FIFO, one-in-flight, cb-then-pump, numbering, failure drain) + lazy batch (send-time build, multi-request AND, empty skip) + keep-alive ping (first-immediate, 24 s quiet, 25 s boundary, overdue, clock-back resync, cadence < server 60 s idle) + long-poll poll-delay (held→0, instant→1 s backoff < 3 s) + inline-page DOM harness (toolbar Enter flush, focus-change clear, partial-success commits, split-job stop, tablet-mode debounce cancel, M21 takeover/re-pair mirror reset) GREEN)")
     }
 }
